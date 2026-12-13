@@ -466,3 +466,47 @@ func TestJournalInitializeStateRootIsAdmitted(t *testing.T) {
 		t.Fatalf("after the initialization ends the next journal operation must enter: %v", err)
 	}
 }
+
+// The bounded idle wait serves the one-shot startup reads: it returns
+// immediately on an idle executor, waits out a busy slot up to its limit,
+// and never blocks past the limit no matter how long the admitted operation
+// runs.
+func TestJournalExecutorBoundedIdleWait(t *testing.T) {
+	journal, fs := newBlockedJournal(t)
+
+	// An idle executor returns without delay.
+	idleStart := time.Now()
+	journal.WaitForAdmittedWorkBounded(2 * time.Second)
+	if elapsed := time.Since(idleStart); elapsed > 250*time.Millisecond {
+		t.Fatalf("idle bounded wait took %s, want immediate", elapsed)
+	}
+
+	// A busy executor returns at the limit, not at the operation's mercy.
+	started := make(chan struct{})
+	go func() {
+		close(started)
+		_, _ = journal.ReadArmingState(context.Background())
+	}()
+	<-started
+	fs.waitBlocked(t)
+	boundedStart := time.Now()
+	journal.WaitForAdmittedWorkBounded(150 * time.Millisecond)
+	elapsed := time.Since(boundedStart)
+	if elapsed < 100*time.Millisecond || elapsed > time.Second {
+		t.Fatalf("bounded wait over a busy slot took %s, want ~150ms", elapsed)
+	}
+
+	// The wait returns as soon as the slot frees when the limit allows it.
+	releaseDone := make(chan struct{})
+	go func() {
+		fs.release()
+		close(releaseDone)
+	}()
+	<-releaseDone
+	journal.WaitForAdmittedWork()
+	freeStart := time.Now()
+	journal.WaitForAdmittedWorkBounded(2 * time.Second)
+	if elapsed := time.Since(freeStart); elapsed > 250*time.Millisecond {
+		t.Fatalf("bounded wait over a freed slot took %s, want immediate", elapsed)
+	}
+}

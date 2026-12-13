@@ -143,14 +143,56 @@ func (s *SBRAgent) recordHeartbeatWrite(latency time.Duration, writeErr error) {
 // SBRStorageUnhealthy Node condition — rather than the raw outcome of the
 // last probe write, which a single hiccup can flip. Best effort like every
 // journal write: a failure is logged and never changes what the agent does.
+//
+// One refusal class is recoverable and must not lose evidence: the journal's
+// single-op admission can refuse with ErrJournalBusy (or expire the caller's
+// wait, ErrJournalWaitExpired) while another admitted operation runs - a
+// short overlap that the previous blocking store serial away. A refused
+// transition verdict is retained as the unrecorded verdict and retried at
+// every later observation (retryUnrecordedVerdict), so the disk evidence for
+// a healthy-to-unhealthy transition cannot vanish for a whole boot because
+// the journal happened to be busy at the exact transition instant. Genuine
+// I/O failures stay logged-only, exactly as before: they replay nothing.
 func (s *SBRAgent) recordStorageVerdict(healthy bool) {
+	s.recordVerdictEntry(s.verdictEntry(healthy))
+}
+
+// retryUnrecordedVerdict retries the retained unrecorded verdict, if any, on
+// the observation cadence: the retained entry is the latest verdict whose
+// recording the journal refused while admission was busy. An obsolete
+// transition is never replayed - a later, different verdict replaces it.
+func (s *SBRAgent) retryUnrecordedVerdict() {
 	if s.journal == nil {
 		return
 	}
-	// Serialized so disk order follows transition order (see the field
-	// comment on verdictWriteMutex); the health lock is not held here.
+	// Serialized so disk order follows transition order; the health lock is
+	// not held here.
 	s.verdictWriteMutex.Lock()
 	defer s.verdictWriteMutex.Unlock()
+	if s.unrecordedVerdict == nil {
+		return
+	}
+	entry := *s.unrecordedVerdict
+	ctx, cancel := context.WithTimeout(context.Background(), journalWriteTimeout)
+	defer cancel()
+	err := s.journal.RecordCondition(ctx, entry)
+	switch {
+	case err == nil:
+		s.unrecordedVerdict = nil
+	case errors.Is(err, bootunit.ErrJournalBusy),
+		errors.Is(err, bootunit.ErrJournalWaitExpired):
+		// The slot is still busy: retry on the next observation. A tighter
+		// spin would contend with the very operation holding admission.
+	default:
+		logger.Error(err, "Failed to record the storage verdict in the journal",
+			"reason", entry.Reason, "path", s.journal.Path())
+		// The refusal is not a busy overlap: give up the retried attempt
+		// without replaying it forever, like every other journal write.
+		s.unrecordedVerdict = nil
+	}
+}
+
+func (s *SBRAgent) verdictEntry(healthy bool) nodestate.ConditionEntry {
 	entry := nodestate.ConditionEntry{
 		Type:   bootunit.StorageUnhealthyConditionType,
 		Status: "False",
@@ -160,12 +202,34 @@ func (s *SBRAgent) recordStorageVerdict(healthy bool) {
 		entry.Status = "True"
 		entry.Reason = "StorageFailuresExceededThreshold"
 	}
+	return entry
+}
 
+// recordVerdictEntry writes one verdict transition under the verdict lock and
+// retains it as the unrecorded verdict when only a busy admission refused it.
+func (s *SBRAgent) recordVerdictEntry(entry nodestate.ConditionEntry) {
+	if s.journal == nil {
+		return
+	}
+	// Serialized so disk order follows transition order (see the field
+	// comment on verdictWriteMutex); the health lock is not held here.
+	s.verdictWriteMutex.Lock()
+	defer s.verdictWriteMutex.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), journalWriteTimeout)
 	defer cancel()
-	if err := s.journal.RecordCondition(ctx, entry); err != nil {
+	switch err := s.journal.RecordCondition(ctx, entry); {
+	case err == nil:
+		// This later verdict supersedes any older unrecorded one.
+		s.unrecordedVerdict = nil
+	case errors.Is(err, bootunit.ErrJournalBusy),
+		errors.Is(err, bootunit.ErrJournalWaitExpired):
+		logger.Error(err, "The journal was busy recording the storage verdict; the verdict is retained and retried",
+			"reason", entry.Reason, "path", s.journal.Path())
+		stored := entry
+		s.unrecordedVerdict = &stored
+	default:
 		logger.Error(err, "Failed to record the storage verdict in the journal",
-			"healthy", healthy, "path", s.journal.Path())
+			"reason", entry.Reason, "path", s.journal.Path())
 	}
 }
 

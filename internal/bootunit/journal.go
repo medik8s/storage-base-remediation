@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"time"
 
 	"github.com/medik8s/common/pkg/nodestate"
 
@@ -227,6 +228,41 @@ func (j *Journal) reconstructDocument(retained map[string]string) *nodestate.Doc
 	return doc
 }
 
+// forgetCachedArming removes the active arming marker from the last-trusted
+// reconstruction cache. A nil expect drops the cached marker unconditionally
+// (the unconditional clear); a non-nil expect drops it only when the cached
+// marker is exactly that decision (the strict conditional clear). The
+// retained per-request records stay untouched. Without this invalidation a
+// marker read before the journal file vanished would live on in the cache
+// and be resurrected by the next deliberative initialization of an absent
+// file - restoring a decision rejoin or the owner had already cleared.
+func (j *Journal) forgetCachedArming(expect *ArmingState) {
+	if j.lastTrusted == nil {
+		return
+	}
+	raw, present := j.lastTrusted.Agent.Extra[KeyArmingState]
+	if !present {
+		return
+	}
+	if expect != nil {
+		cached, err := ParseArmingState(raw)
+		if err != nil || cached == nil ||
+			cached.IncidentID != expect.IncidentID ||
+			cached.BeforeBootID != expect.BeforeBootID ||
+			cached.Phase != expect.Phase {
+			// The cache holds some other decision: strict conditional
+			// semantics keep it.
+			return
+		}
+	}
+	doc := cloneTrustedDocument(j.lastTrusted)
+	if doc == nil {
+		return
+	}
+	delete(doc.Agent.Extra, KeyArmingState)
+	j.lastTrusted = doc
+}
+
 // NewJournal creates a journal rooted at the given state directory. An empty
 // dir selects HostStateRoot. The component is always nodestate.ComponentSBR.
 func NewJournal(dir string) (*Journal, error) {
@@ -267,6 +303,17 @@ func (j *Journal) SealAdmission() {
 // replacement process update the file underneath unfinished work.
 func (j *Journal) WaitForAdmittedWork() {
 	j.exec.waitIdle()
+}
+
+// WaitForAdmittedWorkBounded blocks until no admitted operation remains
+// unfinished, or until the limit expires. It serves the one-shot startup
+// reads whose caller deadlines can expire while this process's own
+// InitializeStateRoot (or any other admitted operation) still occupies the
+// slot: waiting briefly lets those reads find an idle journal instead of
+// being refused busy exactly once, while the bound preserves the
+// unknown-history fallback instead of blocking startup forever.
+func (j *Journal) WaitForAdmittedWorkBounded(limit time.Duration) {
+	j.exec.waitIdleBounded(limit)
 }
 
 // ReadForArming takes the point-in-time view of the journal that
@@ -447,6 +494,14 @@ func (j *Journal) clearArmingStateOp(ctx context.Context) error {
 		return fmt.Errorf("read journal before clear: %w", err)
 	}
 	if res.Status == nodestate.StatusAbsent {
+		// The file is absent, so nothing on disk keeps the marker - but
+		// the reconstruction cache may: the last trusted document this
+		// process read can still hold the marker an earlier read saw, and
+		// the next deliberative initialization of absent history would
+		// otherwise resurrect the cleared marker from that cache. The
+		// unconditional clear invalidates the cached marker exactly as a
+		// successful disk clear would.
+		j.forgetCachedArming(nil)
 		return nil
 	}
 	if !res.Status.Trusted() {
@@ -454,6 +509,10 @@ func (j *Journal) clearArmingStateOp(ctx context.Context) error {
 	}
 	j.rememberTrusted(res.Document)
 	if _, ok := res.Document.Agent.Extra[KeyArmingState]; !ok {
+		// Trusted disk already carries no marker; drop any cached copy so
+		// an absent-file initialization cannot restore a marker the disk
+		// genuinely lacks.
+		j.forgetCachedArming(nil)
 		return nil
 	}
 
@@ -490,6 +549,15 @@ func (j *Journal) clearArmingStateForOp(ctx context.Context, expect *ArmingState
 		return false, fmt.Errorf("read journal before clear: %w", err)
 	}
 	if res.Status == nodestate.StatusAbsent {
+		// The conditional clear cannot prove anything about an absent
+		// file, but the reconstruction cache may still hold the marker
+		// this process read before the file vanished: when that cached
+		// marker is exactly the decision the caller expected to clear,
+		// invalidate it, so a later deliberative initialization cannot
+		// resurrect the decision rejoin just finished removing. A cached
+		// marker for some OTHER decision stays untouched - the strict
+		// conditional semantics survive the cache.
+		j.forgetCachedArming(expect)
 		return false, nil
 	}
 	if !res.Status.Trusted() {
@@ -497,6 +565,9 @@ func (j *Journal) clearArmingStateForOp(ctx context.Context, expect *ArmingState
 	}
 	j.rememberTrusted(res.Document)
 	if _, ok := res.Document.Agent.Extra[KeyArmingState]; !ok {
+		// Trusted disk carries no marker: a cached copy matching the
+		// expected decision cannot claim the disk holds it either.
+		j.forgetCachedArming(expect)
 		return false, nil
 	}
 

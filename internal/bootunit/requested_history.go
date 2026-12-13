@@ -267,6 +267,23 @@ func (j *Journal) saveRequestedDecisionOp(
 		if doc.Agent.Extra == nil {
 			doc.Agent.Extra = make(map[string]string)
 		}
+		// The cached retained record for this request is conflict-checked
+		// BEFORE the first durable write: the reconstruction cache lets an
+		// earlier trusted record for the same CR survive the file's
+		// absence, and publishing the new marker and accounting next to a
+		// stale, conflicting retained record would leave durable state an
+		// existing-file write refuses to produce. Check exactly as
+		// stampRequested does, and without writing anything on conflict.
+		if existing, ok := doc.Agent.Extra[RequestedKey(chosen.IncidentID)]; ok && existing != chosen.String() {
+			return fmt.Errorf("%w: the retained entry holds %s", ErrRequestedConflict, existing)
+		}
+		// The chosen request's retained key is part of the FIRST durable
+		// write itself, not an optional hook the caller may omit: the
+		// complete reconstruction (marker, retained entry, accounting)
+		// must land together, so a failed follow-up can never leave the
+		// disk holding a marker whose request the strict reader cannot
+		// prove.
+		doc.Agent.Extra[RequestedKey(chosen.IncidentID)] = chosen.String()
 		doc.Agent.Extra[KeyStateVersion] = SBRStateVersion
 		doc.Agent.Extra[KeyArmingState] = chosen.String()
 		doc.Agent.Extra[KeyBudgetState] = encoded
@@ -274,10 +291,14 @@ func (j *Journal) saveRequestedDecisionOp(
 			return err
 		}
 		j.rememberTrusted(doc)
-		res, err = j.store.Load(ctx)
-		if err != nil {
-			return fmt.Errorf("reload the initialized journal: %w", err)
-		}
+		// The deliberate initialization IS the completed save: the first
+		// durable write carries the complete choice (cached protected
+		// entries, retained entries, the chosen retained key, the active
+		// marker, and the accounting snapshot), so no reload-and-second
+		// transaction follows. A reload could only find an identical
+		// replay and finish what is already finished, and its own
+		// failure would misreport a durable save.
+		return restoreRequestedFlag(hooks)
 	}
 	if !res.Status.Trusted() {
 		return fmt.Errorf("cannot save the requested decision on %s journal: %w", res.Status, res.Cause)

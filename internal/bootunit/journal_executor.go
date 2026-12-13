@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 )
 
 // Errors returned by journal admission. A refused or expired caller keeps its
@@ -129,5 +130,31 @@ func (e *journalExecutor) waitIdle() {
 			return
 		}
 		<-ch
+	}
+}
+
+// waitIdleBounded blocks until no admitted operation remains unfinished, or
+// until the limit expires - whichever comes first. It serves the one-shot
+// startup reads, whose own caller deadlines can expire while the state-root
+// initialization (or any other admitted operation) still occupies the slot:
+// a bounded wait lets the startup proceed on an idle journal immediately,
+// and preserves today's unknown-history fallback when the slot stays busy
+// past the limit instead of blocking agent startup forever.
+func (e *journalExecutor) waitIdleBounded(limit time.Duration) {
+	if limit <= 0 {
+		return
+	}
+	deadline := time.Now().Add(limit)
+	for {
+		e.mu.Lock()
+		busy := e.busy
+		e.mu.Unlock()
+		if !busy {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

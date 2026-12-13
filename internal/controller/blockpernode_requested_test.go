@@ -1132,3 +1132,194 @@ func TestRetainedWriterInitializationIsProcessScoped(t *testing.T) {
 		}
 	})
 }
+
+// notFoundStatusWriter succeeds every read through the apiReader but fails
+// the status patch with NotFound: the request's absence is PROVEN by the
+// patch response, and the writer must classify it as a failed gate rather
+// than an uncertain outcome.
+type notFoundStatusWriter struct{}
+
+func (notFoundStatusWriter) Create(_ context.Context, _ client.Object, _ client.Object, _ ...client.SubResourceCreateOption) error {
+	return apierrors.NewNotFound(medik8sv1alpha1.GroupVersion.WithResource("storagebasedremediations").GroupResource(), "request")
+}
+
+func (notFoundStatusWriter) Update(_ context.Context, _ client.Object, _ ...client.SubResourceUpdateOption) error {
+	return apierrors.NewNotFound(medik8sv1alpha1.GroupVersion.WithResource("storagebasedremediations").GroupResource(), "request")
+}
+
+func (notFoundStatusWriter) Patch(context.Context, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+	return apierrors.NewNotFound(medik8sv1alpha1.GroupVersion.WithResource("storagebasedremediations").GroupResource(), "request")
+}
+
+func (notFoundStatusWriter) Apply(_ context.Context, _ runtime.ApplyConfiguration, _ ...client.SubResourceApplyOption) error {
+	return apierrors.NewNotFound(medik8sv1alpha1.GroupVersion.WithResource("storagebasedremediations").GroupResource(), "request")
+}
+
+var _ client.StatusWriter = notFoundStatusWriter{}
+
+// A patch NotFound proves the request is absent: the writer reports a failed
+// gate, never an uncertain recording that could free the executor to retain
+// a choice for the absent request.
+func TestBeforeBootIDWriterPatchNotFoundIsAGateFailure(t *testing.T) {
+	// The fixture builder asserts through the global Gomega handler, so a
+	// plain test registers the fail handler first.
+	RegisterFailHandler(Fail)
+	env := requestedSpecState()
+	recorder := &requestEventRecorder{}
+	env.reconciler.requestedWriter = &beforeBootIDWriter{
+		apiReader: env.client,
+		status:    notFoundStatusWriter{},
+		wait:      func(time.Duration) {},
+	}
+	request := &medik8sv1alpha1.StorageBasedRemediation{}
+	if err := env.client.Get(context.Background(), client.ObjectKeyFromObject(env.remediation), request); err != nil {
+		t.Fatal(err)
+	}
+	permitted := func(context.Context) (blockpernode.RequestedLiveFacts, error) {
+		return blockpernode.RequestedLiveFacts{
+			CRUID: string(request.UID), NodeUID: string(requestedSpecNodeUID), ConfigUID: string(requestedSpecConfigUID),
+			BeforeBootID: "", Permitted: true,
+		}, nil
+	}
+	report := env.reconciler.requestedStatusReporter(request)
+	result := env.reconciler.requestedWriter.write(context.Background(), request, report,
+		requestedSpecBootID, requestedSpecBootID, permitted)
+	if result != blockpernode.BootIDWriteGateFailed {
+		t.Fatalf("result=%v; want a failed gate for the proven-absent request", result)
+	}
+	if exhaustions := recorder.exhausted(); len(exhaustions) != 0 {
+		t.Fatalf("a gate failure reported exhausted recordings: %v", exhaustions)
+	}
+	if spent := env.reconciler.requestedWriter.attemptCount(string(request.UID), requestedSpecBootID); spent != 1 {
+		t.Fatalf("the NotFound patch consumed %d attempts; the gate must still count the real patch once", spent)
+	}
+}
+
+// A recording whose bounded reads all failed transiently while NO update was
+// ever sent is retryable: the whole update budget remains, and zero recorded
+// writes is not the design's three-write exception that lets a request
+// proceed.
+func TestBeforeBootIDWriterUnattemptedReadFailureIsRetryable(t *testing.T) {
+	// The fixture builder asserts through the global Gomega handler, so a
+	// plain test registers the fail handler first.
+	RegisterFailHandler(Fail)
+	env := requestedSpecState()
+	recorder := &requestEventRecorder{}
+	env.reconciler.Recorder = recorder
+	env.reconciler.requestedWriter = &beforeBootIDWriter{
+		apiReader: env.client,
+		status:    failingStatusWriter{},
+		wait:      func(time.Duration) {},
+	}
+	request := &medik8sv1alpha1.StorageBasedRemediation{}
+	if err := env.client.Get(context.Background(), client.ObjectKeyFromObject(env.remediation), request); err != nil {
+		t.Fatal(err)
+	}
+	transient := func(context.Context) (blockpernode.RequestedLiveFacts, error) {
+		return blockpernode.RequestedLiveFacts{}, errors.New("the live checks could not run")
+	}
+	report := env.reconciler.requestedStatusReporter(request)
+	result := env.reconciler.requestedWriter.write(context.Background(), request, report,
+		requestedSpecBootID, requestedSpecBootID, transient)
+	if result != blockpernode.BootIDWriteRetry {
+		t.Fatalf("result=%v; want a retryable recording", result)
+	}
+	if spent := env.reconciler.requestedWriter.attemptCount(string(request.UID), requestedSpecBootID); spent != 0 {
+		t.Fatalf("a failed read spent %d update attempts; the budget must be untouched", spent)
+	}
+	if exhaustions := recorder.exhausted(); len(exhaustions) != 0 {
+		t.Fatalf("a retried recording already reported exhaustion: %v", exhaustions)
+	}
+}
+
+// The acceptance survives to the writer's own read: a status writer that
+// removed Acceptance between the revalidation and the writer's second GET
+// cannot make the patch succeed on the newer, unaccepted request. The live
+// gate in the writer's own read closes the write-time gap a carried
+// resourceVersion precondition alone would leave.
+func TestBeforeBootIDWriterGatesOnAcceptanceAtPatchTime(t *testing.T) {
+	// The fixture builder asserts through the global Gomega handler, so a
+	// plain test registers the fail handler first.
+	RegisterFailHandler(Fail)
+	env := requestedSpecState(func(r *medik8sv1alpha1.StorageBasedRemediation, _ *corev1.Node, _ *medik8sv1alpha1.StorageBasedRemediationConfig) {
+		r.Status.Conditions = nil // acceptance was removed after the revalidation passed
+	})
+	recorder := &requestEventRecorder{}
+	env.reconciler.Recorder = recorder
+	env.reconciler.requestedWriter = &beforeBootIDWriter{
+		apiReader: env.client,
+		status:    failingStatusWriter{},
+		wait:      func(time.Duration) {},
+	}
+	request := &medik8sv1alpha1.StorageBasedRemediation{}
+	if err := env.client.Get(context.Background(), client.ObjectKeyFromObject(env.remediation), request); err != nil {
+		t.Fatal(err)
+	}
+	permitted := func(context.Context) (blockpernode.RequestedLiveFacts, error) {
+		// The revalidation just passed on the older, accepted version.
+		return blockpernode.RequestedLiveFacts{
+			CRUID: string(request.UID), NodeUID: string(requestedSpecNodeUID), ConfigUID: string(requestedSpecConfigUID),
+			BeforeBootID: "", Permitted: true,
+		}, nil
+	}
+	report := env.reconciler.requestedStatusReporter(request)
+	result := env.reconciler.requestedWriter.write(context.Background(), request, report,
+		requestedSpecBootID, requestedSpecBootID, permitted)
+	if result != blockpernode.BootIDWriteGateFailed {
+		t.Fatalf("result=%v; want the unaccepted live state to fail the gate", result)
+	}
+	if spent := env.reconciler.requestedWriter.attemptCount(string(request.UID), requestedSpecBootID); spent != 0 {
+		t.Fatalf("an unaccepted request consumed %d update attempts", spent)
+	}
+}
+
+// The pre-dispatch recovery entry suppresses the unknown-history warning for
+// requests that have not been accepted yet: a fresh request on a node whose
+// journal is absent or busy would otherwise warn before it is even
+// actionable. The accepted Execute path keeps reporting the same fact once.
+func TestRecoveryEntrySuppressesUnknownHistoryForUnacceptedRequests(t *testing.T) {
+	// The fixture builder asserts through the global Gomega handler, so a
+	// plain test registers the fail handler first.
+	RegisterFailHandler(Fail)
+
+	t.Run("unaccepted request stays quiet", func(t *testing.T) {
+		env := requestedSpecState(func(r *medik8sv1alpha1.StorageBasedRemediation, _ *corev1.Node, _ *medik8sv1alpha1.StorageBasedRemediationConfig) {
+			r.Status.Conditions = nil // never accepted
+		})
+		env.history.readErr = errors.New("no journal document exists")
+		recorder := &requestEventRecorder{}
+		env.reconciler.Recorder = recorder
+		live := &medik8sv1alpha1.StorageBasedRemediation{}
+		if err := env.client.Get(context.Background(), client.ObjectKeyFromObject(env.remediation), live); err != nil {
+			t.Fatal(err)
+		}
+		env.reconciler.recoverRequestedChoice(context.Background(), live)
+		for _, e := range recorder.events {
+			if strings.Contains(e.reason+e.message, reasonRequestedJournalHistoryUnknown) {
+				t.Fatalf("an unaccepted request reported unknown history: %+v", e)
+			}
+		}
+	})
+
+	t.Run("accepted request reports the unknown history once", func(t *testing.T) {
+		env := requestedSpecState()
+		env.history.readErr = errors.New("no journal document exists")
+		recorder := &requestEventRecorder{}
+		env.reconciler.Recorder = recorder
+		if err := env.drive(); err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, e := range recorder.events {
+			if e.reason == reasonRequestedJournalHistoryUnknown {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Fatalf("unknown-history reports = %d, want exactly one on the accepted path", count)
+		}
+		if reboots := env.host.rebootCalls(); len(reboots) != 1 {
+			t.Fatalf("reboots = %v, the unknown history must still let a permitted choice execute", reboots)
+		}
+	})
+}

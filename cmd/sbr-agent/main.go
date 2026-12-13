@@ -55,6 +55,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
+	"github.com/medik8s/common/pkg/nodestate"
 	"github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
 	"github.com/medik8s/storage-based-remediation/v5/internal/agent"
 	"github.com/medik8s/storage-based-remediation/v5/internal/blockdevice"
@@ -671,6 +672,18 @@ type SBRAgent struct {
 	// with a stale verdict. It is NOT held while sbrHealthyMutex is held:
 	// the disk I/O stays outside the health lock.
 	verdictWriteMutex sync.Mutex
+
+	// unrecordedVerdict is the latest storage-verdict transition whose
+	// journal recording the single-op admission refused while another
+	// admitted operation ran (ErrJournalBusy / ErrJournalWaitExpired): a
+	// short overlap that a blocking store would have serialized away, and
+	// the evidence gap the boot unit must not inherit for a whole boot.
+	// The entry is retried on every later observation until it lands or a
+	// non-busy failure gives it up; a later, different verdict replaces it
+	// so an obsolete transition is never replayed. Guarded by
+	// verdictWriteMutex; nil means every verdict the disk accepted - or
+	// conclusively failed to accept - is settled.
+	unrecordedVerdict *nodestate.ConditionEntry
 
 	// budgetLedger is the reset-budget authority (design §5.6): it refuses
 	// a second autonomous reboot attempt in the same outage and clears the
@@ -1299,7 +1312,11 @@ func (s *SBRAgent) setSBRHealthy(healthy bool) {
 	s.sbrHealthyMutex.Unlock()
 	if changed {
 		s.recordStorageVerdict(healthy)
+		return
 	}
+	// No transition, but an unrecorded verdict may still be waiting for a
+	// free journal slot: the observation cadence is its retry point.
+	s.retryUnrecordedVerdict()
 }
 
 // isSBRHealthy safely reads the SBR health status

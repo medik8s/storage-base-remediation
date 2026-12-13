@@ -532,6 +532,28 @@ func (m *RebootManager) Commit(ctx context.Context, reason string) error {
 	if m.transitions != nil && !m.transitions.retainAutonomous() {
 		return fmt.Errorf("refusing the autonomous reset: a requested choice was retained while the commit was preparing (incident %s)", incidentID)
 	}
+	// The arming marker goes to the journal BEFORE the budget charge:
+	// charging through the ledger-change wrapper asynchronously kicks the
+	// budget mirror, whose admitted write can otherwise occupy the
+	// journal's single admission slot microseconds before this write and
+	// refuse the marker busy - losing the record a same-boot replacement
+	// process needs to resume the committed decision (withhold feeds,
+	// armed-watchdog fallback) even though the file and the disk are
+	// perfectly healthy. The marker is the recovery-critical record; the
+	// charge stays authoritative in memory for this process, and an
+	// unpersisted charge is the failure the design already tolerates.
+	// Only genuinely unrelated in-flight operations can still refuse the
+	// marker, like any other best-effort journal write.
+	arming := &bootunit.ArmingState{
+		Version: 1, Phase: bootunit.PhaseArmed, NodeUID: m.NodeUID, ConfigUID: m.ConfigUID,
+		IncidentID: incidentID, BeforeBootID: bootID, Source: bootunit.SourceAutonomous,
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, armingWriteTimeout)
+	defer cancel()
+	if err := m.Journal.WriteArmingState(writeCtx, arming); err != nil {
+		m.Log.Error(err, "Cannot record the reboot decision in the journal; continuing the committed reset per design 5.6",
+			"incidentID", incidentID)
+	}
 	if m.ledger != nil {
 		attempt := budget.Attempt{
 			ID: incidentID, EpochID: epochID, Kind: budget.KindAutonomous,
@@ -550,16 +572,6 @@ func (m *RebootManager) Commit(ctx context.Context, reason string) error {
 			m.Log.Error(chargeErr, "Cannot persist the reset-budget charge; the in-memory budget is charged",
 				"incidentID", incidentID, "epochID", epochID)
 		}
-	}
-	arming := &bootunit.ArmingState{
-		Version: 1, Phase: bootunit.PhaseArmed, NodeUID: m.NodeUID, ConfigUID: m.ConfigUID,
-		IncidentID: incidentID, BeforeBootID: bootID, Source: bootunit.SourceAutonomous,
-	}
-	writeCtx, cancel := context.WithTimeout(ctx, armingWriteTimeout)
-	defer cancel()
-	if err := m.Journal.WriteArmingState(writeCtx, arming); err != nil {
-		m.Log.Error(err, "Cannot record the reboot decision in the journal; continuing the committed reset per design 5.6",
-			"incidentID", incidentID)
 	}
 	m.commitLatch(reason, true)
 	return nil

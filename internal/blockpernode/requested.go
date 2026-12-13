@@ -74,6 +74,12 @@ const (
 	// BootIDWriteInvalidValue means the intended value itself failed
 	// validation, so it can never reach the CR field.
 	BootIDWriteInvalidValue
+	// BootIDWriteRetry means the recording never sent an update: its
+	// bounded reads failed transiently while the whole update budget
+	// remains. A later reconciliation must retry the recording before the
+	// choice proceeds - zero recorded writes is not the design's
+	// three-write exception.
+	BootIDWriteRetry
 )
 
 // String exposes the recording outcome for reports.
@@ -91,6 +97,8 @@ func (r BootIDWriteResult) String() string {
 		return "gate-failed"
 	case BootIDWriteInvalidValue:
 		return "invalid-value"
+	case BootIDWriteRetry:
+		return "retry"
 	}
 	return "unknown"
 }
@@ -164,6 +172,14 @@ func (o RequestedOutcome) String() string {
 // A nil History means journal history is unknown: reads never confirm absence
 // and saves always fail, but the requested path stays available.
 type RequestedExecutor struct {
+	// ResetDisabled suppresses every NEW requested choice, mirroring the
+	// autonomous manager's treatment of a reset-disabled deployment
+	// (--reboot-method=none): no choice is retained, no feed stops, no
+	// software reboot is invoked, and no armed watchdog is left unfed.
+	// Proven same-boot continuations keep their recovery: a resume is a
+	// continuation of an already made decision, and a skipped or deferred
+	// record keeps reporting without a reboot either way.
+	ResetDisabled bool
 	// History is the retained requested record storage.
 	History requestedHistory
 	// ReadMarker reads the active arming marker. It is nil when no journal
@@ -326,7 +342,7 @@ func (e *RequestedExecutor) RecoverExistingChoice(
 // newChoices selects whether the new-choice permission gates and execution
 // run, or whether the entry only surfaces continuations and record checks.
 func (e *RequestedExecutor) executeWithFacts(
-	_ context.Context,
+	ctx context.Context,
 	current string,
 	facts RequestedLiveFacts,
 	cb RequestedCallbacks,
@@ -377,8 +393,39 @@ func (e *RequestedExecutor) executeWithFacts(
 		// permission gates.
 		return RequestedHeld, nil
 	}
+	if e.ResetDisabled {
+		// A reset-disabled deployment never retains a new requested
+		// choice: retaining one would stop feeding an armed watchdog and
+		// let the hardware timeout perform the very reset the operator
+		// disabled. Proven same-boot continuations returned above.
+		return RequestedHeld, nil
+	}
 	if !facts.Permitted {
 		return RequestedHeld, nil
+	}
+	if recordResult == nil {
+		// No bounded writer runs on this pass, so nothing has re-read the
+		// live gates since LiveChecks - and the journal history read
+		// between them takes up to two seconds. A request can become
+		// deleting, unaccepted, or unbound inside that wait; the decision
+		// to reboot must not rest on the earlier permission result
+		// (design 5.7 step 6). Re-run the live checks: fresh permission
+		// and an unchanged original record proceed, anything else holds
+		// for the next reconciliation.
+		fresh, err := cb.LiveChecks(ctx)
+		if err != nil {
+			return RequestedHeld, err
+		}
+		if !fresh.Permitted {
+			return RequestedHeld, nil
+		}
+		if fresh.BeforeBootID != facts.BeforeBootID ||
+			fresh.NodeUID != facts.NodeUID || fresh.ConfigUID != facts.ConfigUID {
+			// The request's recorded evidence or identity changed during
+			// the reads: re-decide against the fresh record on the next
+			// pass instead of acting on stale evidence.
+			return RequestedHeld, nil
+		}
 	}
 
 	// Record the original boot ID when the comparison asked for it and no
@@ -395,6 +442,13 @@ func (e *RequestedExecutor) executeWithFacts(
 			// Another writer set a different value. Repairs are
 			// impossible and overwrites forbidden: requeue through
 			// fresh checks.
+			return RequestedHeld, nil
+		}
+		if result == BootIDWriteRetry {
+			// The recording sent no update and spent no budget: the read
+			// preparation failed transiently. Zero recorded writes is not
+			// the three-write exception, so the choice holds and the next
+			// reconciliation retries the recording.
 			return RequestedHeld, nil
 		}
 		e.reportRecording(cb, facts, result)

@@ -209,6 +209,24 @@ func (c *InvocationCoordinator) ShutdownProtection() bool {
 		c.recoveryInFlight > 0 || c.callers > 0
 }
 
+// ShutdownProtectionDecided reports the DECIDED protection alone: the
+// preserved latch, the autonomous standby, and the recovery-in-flight pins,
+// WITHOUT the still-registered callers term. The exit path reads it after
+// the seal and the bounded caller drain close the device: after the seal no
+// caller can retain a choice or publish a latch, so an unresolved caller at
+// drain expiry carries no decision and must not keep an armed, unfed device
+// (design 5.4: a planned stop with no reboot decision disarms). Everything
+// that proves a decision - a claimed choice's latch, a standby, a strict
+// proof pin - still counts.
+func (c *InvocationCoordinator) ShutdownProtectionDecided() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.preserved || c.autonomousStandby || c.recoveryInFlight > 0
+}
+
 // ConvertPinToStandby performs the F43 transfer in ONE coordinator
 // critical section: the recovery-in-flight pin releases and the
 // autonomous standby installs without an intermediate instant in which a

@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -499,5 +500,113 @@ func TestStartupNodeUIDWiringDropsAForeignEpochWhenTheBootUnitIsOff(t *testing.T
 	}
 	if ledger := agent.loadBudgetLedger(); ledger == nil || !ledger.PermitsAutonomous() {
 		t.Fatal("the replaced Node inherited its predecessor's spent budget through the startup wiring")
+	}
+}
+
+// A storage-verdict transition refused by the journal's single-op admission
+// is retained and retried on the observation cadence - the boot unit's
+// evidence for a healthy-to-unhealthy transition cannot vanish for a whole
+// boot because the journal happened to be busy at the transition instant. A
+// later, different verdict replaces the retained one, and a non-busy failure
+// gives the retry up.
+func TestStorageVerdictSurvivesBusyJournalAdmission(t *testing.T) {
+	if err := initializeLogger("info"); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := bootunit.NewJournal(nodestatetest.TempStateDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Occupy the journal's admission deterministically: an admitted
+	// budget mutation blocks on this channel after its caller deadline
+	// already expired, so every journal caller is refused busy until the
+	// channel closes.
+	held := make(chan struct{})
+	holderDone := make(chan struct{})
+	go func() {
+		defer close(holderDone)
+		// The holder retries its admission: a probe racing its first
+		// attempt can briefly hold the slot and busy-refuse the holder.
+		for {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+			err := journal.WriteBudgetState(ctx, func(*budget.State) (*budget.State, error) {
+				<-held
+				empty := budget.State{}
+				return &empty, nil
+			})
+			cancel()
+			if !errors.Is(err, bootunit.ErrJournalBusy) {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	// Give the holder the head start it needs to win admission.
+	time.Sleep(100 * time.Millisecond)
+
+	untilBusy := func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		_, err := journal.ReadBudgetState(ctx)
+		return errors.Is(err, bootunit.ErrJournalBusy) || errors.Is(err, bootunit.ErrJournalWaitExpired)
+	}
+	for i := 0; i < 100 && !untilBusy(); i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !untilBusy() {
+		t.Fatal("the blocking holder never occupied journal admission")
+	}
+
+	agent := &SBRAgent{journal: journal}
+	// A zero-value agent already reads healthy: the first transition
+	// re-asserts the healthy verdict, the second publishes the unhealthy
+	// transition. Both run while admission is busy, so the retained
+	// pending entry must carry the LATEST (unhealthy) verdict.
+
+	agent.setSBRHealthy(true)
+	agent.setSBRHealthy(false)
+	agent.verdictWriteMutex.Lock()
+	pending := agent.unrecordedVerdict
+	agent.verdictWriteMutex.Unlock()
+	if pending == nil {
+		t.Fatal("the busy-refused verdict transition was dropped instead of retained")
+	}
+	if pending.Status != "True" || pending.Reason != "StorageFailuresExceededThreshold" {
+		t.Fatalf("retained verdict = %+v, want the unhealthy transition", *pending)
+	}
+
+	// Release admission and flush the retained verdict on the observation
+	// cadence hook.
+	close(held)
+	<-holderDone
+	journal.WaitForAdmittedWork()
+	agent.retryUnrecordedVerdict()
+	agent.verdictWriteMutex.Lock()
+	stillPending := agent.unrecordedVerdict
+	agent.verdictWriteMutex.Unlock()
+	if stillPending != nil {
+		t.Fatalf("the retained verdict did not flush once admission freed: %+v", *stillPending)
+	}
+	// The disk now carries the unhealthy transition as the boot unit's
+	// evidence: the boot unit's arming snapshot reads the storage verdict
+	// the transition published.
+	snap := journal.ReadForArming(context.Background(), "")
+	if !snap.StorageWasUnhealthy() {
+		t.Fatalf("journal verdict shows healthy, want the retained unhealthy evidence on disk")
+	}
+
+	// A later, different transition replaces the retained verdict rather
+	// than replaying an obsolete one.
+	agent.setSBRHealthy(true)
+	agent.verdictWriteMutex.Lock()
+	pending = agent.unrecordedVerdict
+	agent.verdictWriteMutex.Unlock()
+	if pending != nil {
+		t.Fatal("the healthy transition left a retained pending verdict behind")
+	}
+	snap = journal.ReadForArming(context.Background(), "")
+	if snap.StorageWasUnhealthy() {
+		t.Fatal("journal verdict still shows unhealthy, want the recovered verdict on disk")
 	}
 }

@@ -182,34 +182,44 @@ func (a *blockPerNodeAccounting) persistLoop() {
 //
 // The sync.Once of round 1 is gone (F20): execution suppression is keyed
 // by the exact attempt identity inside the executor and the shared choice
-// state, so a distinct request never inherits a process-global limit. Each
-// start clears one pending mark when its goroutine begins, and the owner's
-// exit waits on the coordinator - never on a stalled command's return.
+// state, so a distinct request never inherits a process-global limit.
+//
+// The invocation's pending mark is the exit barrier, and it releases only
+// on the ADAPTER'S OWN acknowledged start - the `started` callback the
+// adapter calls immediately before its first command runs. Clearing the
+// mark at goroutine entry instead would let a descheduled goroutine lose
+// the reboot entirely: the owner's exit would complete and the process
+// would die between "mark cleared" and "command executed", with no
+// qualified watchdog to complete the reset (F-review). A stalled command
+// still never holds the exit after it began, and an adapter that returns
+// without acting (a reset-disabled method) releases the barrier through
+// its immediate acknowledgment.
 type chosenExecution struct {
 	coordinator *blockpernode.InvocationCoordinator
-	invoke      func(reason string)
+	invoke      func(reason string, started func())
 }
 
-func newChosenExecution(invoke func(reason string)) *chosenExecution {
+func newChosenExecution(invoke func(reason string, started func())) *chosenExecution {
 	return &chosenExecution{
 		coordinator: blockpernode.NewInvocationCoordinator(),
 		invoke:      invoke,
 	}
 }
 
-// start launches the adapter in its own goroutine. The goroutine clears
-// its pending mark FIRST, through the coordinator, so the owner's exit
-// passes exactly when every started invocation is running independently -
-// a stalled command never holds the exit, and an invocation that has not
-// entered yet does.
+// start launches the adapter in its own goroutine with its started
+// acknowledgment. The pending mark stays held until the adapter
+// acknowledges the actual command start (or returns, which releases the
+// barrier so the exit can never strand on an adapter that will not act).
 func (c *chosenExecution) start(reason string) {
 	if c == nil {
 		return
 	}
 	pending := c.coordinator
 	go func() {
-		pending.Started()
-		c.invoke(reason)
+		var once sync.Once
+		started := func() { once.Do(pending.Started) }
+		c.invoke(reason, started)
+		started()
 	}()
 }
 
@@ -253,7 +263,9 @@ func (h *blockPerNodeRequestedHistory) SaveRequestedDecision(
 // and its journal adapter. A nil journal leaves the requested path fully
 // available with unknown history: reads never confirm absence and saves
 // report failure, but choices, feed stops, and software execution do not
-// depend on the journal.
+// depend on the journal. resetDisabled mirrors the autonomous manager's
+// treatment of --reboot-method=none (blockpernode_mode.go wires the same
+// flag there): a reset-disabled host never retains a NEW requested choice.
 func newBlockPerNodeRequestedExecutor(
 	journal *bootunit.Journal,
 	ledger *budget.Ledger,
@@ -262,13 +274,15 @@ func newBlockPerNodeRequestedExecutor(
 	rebootCommitted *atomic.Bool,
 	configEvent func(eventType, reason, message string),
 	invocation *chosenExecution,
+	resetDisabled bool,
 	log logr.Logger,
 ) *blockpernode.RequestedExecutor {
 	executor := &blockpernode.RequestedExecutor{
-		Ledger:   ledger,
-		BootID:   currentHostBootID,
-		NewEpoch: budget.NewLocalEpochID,
-		Log:      log,
+		Ledger:        ledger,
+		BootID:        currentHostBootID,
+		NewEpoch:      budget.NewLocalEpochID,
+		Log:           log,
+		ResetDisabled: resetDisabled,
 		StopFeeding: func() {
 			if wdCancel != nil {
 				wdCancel()

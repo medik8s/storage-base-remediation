@@ -31,6 +31,14 @@ const (
 // process-scoped update attempts without a confirmation.
 const reasonBootIDRecordingExhausted = "RequestedBootIDRecordingExhausted"
 
+// reasonRequestedJournalHistoryUnknown is the executor's unknown-history
+// report reason. The pre-dispatch recovery entry suppresses it for requests
+// that have not been accepted yet: a fresh request on a node whose journal
+// is absent or busy would otherwise raise a warning before it is even
+// actionable, while the accepted Execute path keeps reporting the same fact
+// once.
+const reasonRequestedJournalHistoryUnknown = "RequestedJournalHistoryUnknown"
+
 // SetRequestedExecutor activates the requested connection between this
 // reconciler and the host-owned requested executor. The caller must be the
 // process that holds the exclusive host lock: activation is what gives
@@ -133,10 +141,28 @@ func (r *SBRRemediationReconciler) executeRequestedWith(
 			return ctrl.Result{}, nil
 		}
 		// The recovery-only entry applies the original-record comparison
-		// without the new-choice gates.
+		// without the new-choice gates. Its Report drops ONE fact for
+		// requests that have not been accepted yet: the unknown-history
+		// warning would fire through the pre-dispatch recovery read for
+		// every fresh request on a node whose journal is absent or busy -
+		// before the request is even actionable, and in detect-only mode.
+		// The conflict and malformed evidence reports stay: they describe
+		// records that exist. Once a request is accepted, Execute's own
+		// report keeps the unknown-history fact exactly as before, and a
+		// later accepted pass re-reports it once.
+		recoveryReport := cb.Report
+		if recoveryReport != nil && !acceptedCondition(remediation) {
+			inner := recoveryReport
+			recoveryReport = func(eventType, reason, message string) {
+				if reason == reasonRequestedJournalHistoryUnknown {
+					return
+				}
+				inner(eventType, reason, message)
+			}
+		}
 		outcome, err = executor.RecoverExistingChoice(ctx, facts, blockpernode.RequestedCallbacks{
 			WriteBeforeBootID: cb.WriteBeforeBootID,
-			Report:            cb.Report,
+			Report:            recoveryReport,
 		})
 		if err != nil {
 			// Recovery is best effort: a transient read error never
@@ -331,12 +357,19 @@ func (w *beforeBootIDWriter) write(
 				// failure.
 				return blockpernode.BootIDWriteGateFailed
 			}
-			// The fresh checks could not run: a transient read
-			// failure. The earlier verified request stands; a later
-			// reconciliation retries with the remaining budget.
-			if attempted {
-				w.reportExhausted(remediation, report, last)
+			if !attempted {
+				// The fresh checks could not run and NO update was
+				// ever sent: the whole update budget remains. Zero
+				// recorded writes is not the design's three-write
+				// exception, so the caller holds the request and a
+				// later reconciliation retries the recording with
+				// the untouched budget.
+				return blockpernode.BootIDWriteRetry
 			}
+			// A real update attempt preceded this transient read
+			// failure: the earlier verified request stands, and the
+			// spent budget governs (spec RR-05).
+			w.reportExhausted(remediation, report, last)
 			return last
 		}
 		if !facts.Permitted {
@@ -434,6 +467,13 @@ func (w *beforeBootIDWriter) updateOnce(
 	switch {
 	case err == nil:
 		return blockpernode.BootIDWriteConfirmed
+	case apierrors.IsNotFound(err):
+		// The patch already proved the request is absent: a known failed
+		// gate, never an uncertain outcome (F12/F09). Without this case a
+		// NotFound fell through to the confirmation read, whose own
+		// transient failure would leave the executor free to retain a
+		// choice for a request whose absence was proven.
+		return blockpernode.BootIDWriteGateFailed
 	case apierrors.IsConflict(err):
 		// A version conflict requires fresh identities, eligibility,
 		// and saved-value checks before another update; the outer loop
@@ -451,11 +491,16 @@ func (w *beforeBootIDWriter) updateOnce(
 }
 
 // gateFromLivePrerequisites checks the request's live state in the writer's
-// own reads: the incarnation, the deletion timestamp, and the finalizer.
-// Known absence, replacement, deletion, or a removed finalizer is a gate
-// failure that stops the recording and any new choice - never a mere
-// recording failure. BootIDWriteConfirmed doubles as the zero "no gate
-// failed" value here.
+// own reads: the incarnation, the deletion timestamp, the finalizer, and the
+// acceptance. Known absence, replacement, deletion, a removed finalizer, or
+// a removed acceptance is a gate failure that stops the recording and any
+// new choice - never a mere recording failure. The acceptance check closes
+// the write-time gap: a status writer can remove Acceptance between the
+// revalidation and the writer's own read, and a patch built on that newer
+// object must not record the original boot ID for an unaccepted request
+// (the resourceVersion precondition alone would not conflict in that
+// window). BootIDWriteConfirmed doubles as the zero "no gate failed" value
+// here.
 func gateFromLivePrerequisites(
 	live *medik8sv1alpha1.StorageBasedRemediation, expectedUID types.UID,
 ) blockpernode.BootIDWriteResult {
@@ -466,6 +511,9 @@ func gateFromLivePrerequisites(
 		return blockpernode.BootIDWriteGateFailed
 	}
 	if !controllerutil.ContainsFinalizer(live, SBRRemediationFinalizer) {
+		return blockpernode.BootIDWriteGateFailed
+	}
+	if !acceptedCondition(live) {
 		return blockpernode.BootIDWriteGateFailed
 	}
 	return blockpernode.BootIDWriteConfirmed

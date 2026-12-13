@@ -191,9 +191,9 @@ func TestBlockPerNodeRequestedAcceptedPath(t *testing.T) {
 		if err != nil || outcome != blockpernode.RequestedExecuted {
 			t.Fatalf("outcome = %s, err = %v", outcome, err)
 		}
-		if env.host.rebootCount() != 1 || env.host.stopFeed != 1 {
+		if env.host.rebootCount() != 1 || env.host.feedCount() != 1 {
 			t.Fatalf("reboots = %d, feeds stopped = %d; want one invocation with feeds stopped",
-				env.host.rebootCount(), env.host.stopFeed)
+				env.host.rebootCount(), env.host.feedCount())
 		}
 		if fixtures.accepted.Reason != bpnReasonTargetCordon {
 			t.Fatal("the stored acceptance reason must survive execution")
@@ -807,11 +807,14 @@ func TestBlockPerNodeRequestedJournalWait(t *testing.T) {
 		// executor's save will admit and park inside the atomic
 		// replacement itself.
 		env.fs.blockOn(nodestatetest.OpCreateTemp)
-		// The chosen invocation's adapter stalls on the gate after
-		// Started() clears the pending mark: the exit waits for the
-		// START, never for the adapter's return.
+		// The chosen invocation's adapter acknowledges the actual command
+		// start and then stalls on the gate: the exit barrier releases at
+		// the acknowledgment, never at the adapter's return.
 		invocationGate := make(chan struct{})
-		invocation := newChosenExecution(func(string) { <-invocationGate })
+		invocation := newChosenExecution(func(reason string, started func()) {
+			started()
+			<-invocationGate
+		})
 		env.executor.Reboot = invocation.start
 		env.executor.Invocation = invocation.coordinator
 
@@ -826,10 +829,10 @@ func TestBlockPerNodeRequestedJournalWait(t *testing.T) {
 		// CreateTemp inside admission.
 		env.fs.waitBlocked(t)
 		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) && env.host.stopFeed != 1 {
+		for time.Now().Before(deadline) && env.host.feedCount() != 1 {
 			time.Sleep(5 * time.Millisecond)
 		}
-		if env.host.stopFeed != 1 {
+		if env.host.feedCount() != 1 {
 			t.Fatal("the chosen reboot never stopped feeds")
 		}
 
@@ -860,10 +863,11 @@ func TestBlockPerNodeRequestedJournalWait(t *testing.T) {
 		// The reconciling caller's two-second save deadline expires; the
 		// caller returns with the wait-expiry error and proceeds to the
 		// invocation. The started goroutine clears the pending mark by
-		// RUNNING - the mark is not cleared by the save's result - and
-		// the exit still cannot finish, because the admitted save worker
-		// remains parked in the replacement. This is the exact
-		// idleness-before-result-handoff gap from journal_executor.go.
+		// ACKNOWLEDGING the command start - the mark is not cleared by
+		// the save's result - and the exit still cannot finish, because
+		// the admitted save worker remains parked in the replacement.
+		// This is the exact idleness-before-result-handoff gap from
+		// journal_executor.go.
 		startedAt := time.Now()
 		invocationStarted := make(chan struct{})
 		go func() {
@@ -919,7 +923,7 @@ func TestBlockPerNodeRequestedJournalWait(t *testing.T) {
 		fresh := env.replacement(t)
 		invocationGate := make(chan struct{})
 		defer close(invocationGate)
-		invocation := newChosenExecution(func(string) { <-invocationGate })
+		invocation := newChosenExecution(func(reason string, started func()) { <-invocationGate })
 		fresh.executor.Reboot = invocation.start
 		fresh.executor.Invocation = invocation.coordinator
 		outcome, err := fresh.execute(newBpnRequestedFixtures())
@@ -943,7 +947,7 @@ func TestBlockPerNodeRequestedJournalWait(t *testing.T) {
 		// The journal-less variant coordinates the same way (F22): the
 		// exit body is journal-nil-safe.
 		noJournalEnv := newBpnRequestedEnv(t, false)
-		inv2 := newChosenExecution(func(string) {})
+		inv2 := newChosenExecution(func(reason string, started func()) {})
 		noJournalEnv.executor.Invocation = inv2.coordinator
 		ready := make(chan struct{})
 		go func() {
@@ -972,7 +976,10 @@ func TestBlockPerNodeRequestedJournalWait(t *testing.T) {
 		env := newBpnRequestedEnv(t, false)
 		invocationGate := make(chan struct{})
 		defer close(invocationGate)
-		invocation := newChosenExecution(func(string) { <-invocationGate })
+		invocation := newChosenExecution(func(reason string, started func()) {
+			started()
+			<-invocationGate
+		})
 		env.executor.Reboot = invocation.start
 		env.executor.Invocation = invocation.coordinator
 		entered := make(chan struct{})
@@ -1018,9 +1025,10 @@ func TestBlockPerNodeRequestedJournalWait(t *testing.T) {
 		if err := <-executed; err != nil {
 			t.Fatal(err)
 		}
-		// The invocation goroutine began - its mark cleared at entry -
-		// while the ADAPTER still parks on the gate. The exit finishes
-		// for the START and never waits for the adapter's return.
+		// The invocation goroutine began - its mark cleared at the
+		// adapter's start acknowledgment - while the ADAPTER still parks
+		// on the gate. The exit finishes for the START and never waits
+		// for the adapter's return.
 		select {
 		case <-exitDone:
 		case <-time.After(5 * time.Second):
@@ -1044,7 +1052,7 @@ func TestBlockPerNodeRequestedJournalWait(t *testing.T) {
 		if err != nil || outcome != blockpernode.RequestedExecuted {
 			t.Fatalf("outcome = %s, err = %v", outcome, err)
 		}
-		if env.host.rebootCount() != 1 || env.host.stopFeed != 1 {
+		if env.host.rebootCount() != 1 || env.host.feedCount() != 1 {
 			t.Fatal("the software invocation and the withheld feeds must remain observable during retention")
 		}
 	})
@@ -1412,8 +1420,8 @@ func TestBlockPerNodeRequestedWatchdog(t *testing.T) {
 		if _, err := env.execute(newBpnRequestedFixtures()); err != nil {
 			t.Fatal(err)
 		}
-		if env.host.stopFeed != 1 {
-			t.Fatalf("feed stops = %d, want the armed watchdog's feeds stopped once", env.host.stopFeed)
+		if env.host.feedCount() != 1 {
+			t.Fatalf("feed stops = %d, want the armed watchdog's feeds stopped once", env.host.feedCount())
 		}
 		if env.host.rebootCount() != 1 {
 			t.Fatal("the software adapter was not invoked for the chosen reboot")
@@ -1430,10 +1438,10 @@ func TestBlockPerNodeRequestedWatchdog(t *testing.T) {
 			done <- err
 		}()
 		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) && env.host.stopFeed != 1 {
+		for time.Now().Before(deadline) && env.host.feedCount() != 1 {
 			time.Sleep(5 * time.Millisecond)
 		}
-		if env.host.stopFeed != 1 {
+		if env.host.feedCount() != 1 {
 			t.Fatal("feeds did not stop before the command ran")
 		}
 		// While the command stalls, feeds stay stopped and the committed
@@ -1555,7 +1563,7 @@ func TestBlockPerNodeRequestedWatchdog(t *testing.T) {
 		// The earlier boot's stop-feeding instruction does not apply:
 		// current-boot feeding remains possible and the shutdown flag
 		// stays unset.
-		if fresh.host.stopFeed != 0 || fresh.host.committed.Load() {
+		if fresh.host.feedCount() != 0 || fresh.host.committed.Load() {
 			t.Fatal("the earlier boot's stop-feeding instruction applied to the current boot")
 		}
 	})
@@ -1633,7 +1641,7 @@ func TestBlockPerNodeRequestedRecovery(t *testing.T) {
 		if fresh.host.rebootCount() != 0 {
 			t.Fatal("the resumed choice invoked a software command")
 		}
-		if fresh.host.stopFeed != 1 {
+		if fresh.host.feedCount() != 1 {
 			t.Fatal("the resumed choice did not stop feeds")
 		}
 	})
@@ -1696,7 +1704,7 @@ func TestBlockPerNodeRequestedRecovery(t *testing.T) {
 		if outcome != blockpernode.RequestedSkipped || fresh.host.rebootCount() != 0 {
 			t.Fatalf("outcome = %s", outcome)
 		}
-		if fresh.host.stopFeed != 0 {
+		if fresh.host.feedCount() != 0 {
 			t.Fatal("the earlier boot's stop-feeding instruction stopped current-boot feeding")
 		}
 	})
@@ -1759,7 +1767,7 @@ func TestBlockPerNodeRequestedRecovery(t *testing.T) {
 		if fresh.host.rebootCount() != 0 {
 			t.Fatal("a resumed choice must invoke zero software commands")
 		}
-		if fresh.host.stopFeed != 1 {
+		if fresh.host.feedCount() != 1 {
 			t.Fatal("the resumed choice must stop the feeds despite the failed gate")
 		}
 
@@ -1774,7 +1782,7 @@ func TestBlockPerNodeRequestedRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if outcome2 != blockpernode.RequestedHeld || fresh2.host.rebootCount() != 0 || fresh2.host.stopFeed != 0 {
+		if outcome2 != blockpernode.RequestedHeld || fresh2.host.rebootCount() != 0 || fresh2.host.feedCount() != 0 {
 			t.Fatalf("outcome = %s; without a proven same-boot record the failed gate must hold the new choice", outcome2)
 		}
 	})
@@ -1930,7 +1938,7 @@ func TestBlockPerNodeRequestedRetrySemantics(t *testing.T) {
 					}
 				}
 			}()
-			rebootBlockPerNode(RebootMethodSystemctlReboot, "test", logr.Discard())
+			rebootBlockPerNode(RebootMethodSystemctlReboot, "test", logr.Discard(), nil)
 		})
 
 		t.Run("the first successful command ends the sequence", func(t *testing.T) {
@@ -1945,7 +1953,7 @@ func TestBlockPerNodeRequestedRetrySemantics(t *testing.T) {
 					}
 					return errors.New("command failed")
 				}
-				rebootBlockPerNode(RebootMethodSystemctlReboot, "test", logr.Discard())
+				rebootBlockPerNode(RebootMethodSystemctlReboot, "test", logr.Discard(), nil)
 				if len(seen) != success+1 {
 					t.Fatalf("success at %d: attempted %q, want %d commands", success, seen, success+1)
 				}
@@ -1966,7 +1974,7 @@ func TestBlockPerNodeRequestedRetrySemantics(t *testing.T) {
 			runRebootCommand = func(string, ...string) error { return errors.New("command failed") }
 			func() {
 				defer func() { _ = recover() }()
-				rebootBlockPerNode(RebootMethodSystemctlReboot, "test", logr.Discard())
+				rebootBlockPerNode(RebootMethodSystemctlReboot, "test", logr.Discard(), nil)
 			}()
 			if elapsed := time.Since(start); elapsed > time.Second {
 				t.Fatalf("the fallback sequence slept: %s", elapsed)
@@ -1981,7 +1989,7 @@ func TestBlockPerNodeRequestedRetrySemantics(t *testing.T) {
 				ran = true
 				return nil
 			}
-			rebootBlockPerNode(RebootMethodNone, "test", logr.Discard())
+			rebootBlockPerNode(RebootMethodNone, "test", logr.Discard(), nil)
 			if ran {
 				t.Fatal("method none must not run a command")
 			}
@@ -2003,7 +2011,7 @@ func TestBlockPerNodeRequestedRetrySemantics(t *testing.T) {
 					t.Fatal("the panic path must not run commands")
 				}
 			}()
-			rebootBlockPerNode("unexpected-method", "test", logr.Discard())
+			rebootBlockPerNode("unexpected-method", "test", logr.Discard(), nil)
 		})
 
 		t.Run("a stalled command blocks later fallbacks without restarting feeds", func(t *testing.T) {
@@ -2023,7 +2031,7 @@ func TestBlockPerNodeRequestedRetrySemantics(t *testing.T) {
 			env := newBpnRequestedEnv(t, true)
 			env.executor.Reboot = func(reason string) {
 				defer func() { _ = recover() }() // the exhausted chain panics by contract
-				rebootBlockPerNode(RebootMethodSystemctlReboot, reason, logr.Discard())
+				rebootBlockPerNode(RebootMethodSystemctlReboot, reason, logr.Discard(), nil)
 			}
 			done := make(chan struct{})
 			go func() {
@@ -2037,10 +2045,10 @@ func TestBlockPerNodeRequestedRetrySemantics(t *testing.T) {
 			// conditions settle before the assertion below runs.
 			deadline := time.Now().Add(5 * time.Second)
 			for time.Now().Before(deadline) &&
-				(env.host.stopFeed != 1 || atomic.LoadInt32(&attempts) != 1) {
+				(env.host.feedCount() != 1 || atomic.LoadInt32(&attempts) != 1) {
 				time.Sleep(5 * time.Millisecond)
 			}
-			if env.host.stopFeed != 1 {
+			if env.host.feedCount() != 1 {
 				t.Fatal("feeds did not stop for the stalled command")
 			}
 			if atomic.LoadInt32(&attempts) != 1 {
@@ -2064,7 +2072,7 @@ func TestBlockPerNodeRequestedRetrySemantics(t *testing.T) {
 			env := newBpnRequestedEnv(t, true)
 			env.executor.Reboot = func(reason string) {
 				defer func() { _ = recover() }()
-				rebootBlockPerNode(RebootMethodSystemctlReboot, reason, logr.Discard())
+				rebootBlockPerNode(RebootMethodSystemctlReboot, reason, logr.Discard(), nil)
 			}
 			fixtures := newBpnRequestedFixtures()
 			before := env.currentBoot()
@@ -2093,8 +2101,8 @@ func TestBlockPerNodeRequestedRetrySemantics(t *testing.T) {
 			// this separate goroutine either way.
 			if os.Getenv("SBR_REQUESTED_PANIC_CHILD") == "1" {
 				runRebootCommand = func(string, ...string) error { return errors.New("command failed") }
-				invocation := newChosenExecution(func(reason string) {
-					rebootBlockPerNode(RebootMethodSystemctlReboot, reason, logr.Discard())
+				invocation := newChosenExecution(func(reason string, started func()) {
+					rebootBlockPerNode(RebootMethodSystemctlReboot, reason, logr.Discard(), started)
 				})
 				// A caller-side recovery wrapper around the start: it
 				// cannot intercept what the goroutine panics with.
@@ -2579,7 +2587,7 @@ func TestBlockPerNodeRequestedPausedRecoveryShutdown(t *testing.T) {
 		// ONE coordinator throughout (round 7's wiring correction): the
 		// exit body, the decision, and the recovery all observe the same
 		// invocation coordination that the production mode wires.
-		invocation := newChosenExecution(func(string) {})
+		invocation := newChosenExecution(func(reason string, started func()) {})
 		coord := invocation.coordinator
 		fresh.executor.Invocation = coord
 		fresh.executor.UseChoiceState(shared)
@@ -2664,7 +2672,7 @@ func TestBlockPerNodeRequestedPausedRecoveryShutdown(t *testing.T) {
 		if outcome != blockpernode.RequestedHeld {
 			t.Fatalf("outcome = %s; the sealed shutdown must refuse the retention (F40)", outcome)
 		}
-		if fresh.host.stopFeed != 0 {
+		if fresh.host.feedCount() != 0 {
 			t.Fatal("the refused recovery stopped feeds after the decision")
 		}
 		if fresh.executor.OwnsChoiceOfBoot(bpnRequestedCRUID, currentHostBootID()) {
@@ -2729,7 +2737,7 @@ func TestBlockPerNodeRequestedShutdownProtocol(t *testing.T) {
 		}
 		fresh := env.replacement(t)
 		shared := blockpernode.NewChoiceState()
-		invocation := newChosenExecution(func(string) {})
+		invocation := newChosenExecution(func(reason string, started func()) {})
 		coord := invocation.coordinator
 		fresh.executor.Invocation = coord
 		fresh.executor.UseChoiceState(shared)
@@ -2884,7 +2892,7 @@ func TestBlockPerNodeRequestedStandbyTransfer(t *testing.T) {
 		client := fake.NewClientBuilder().WithScheme(scheme).Build()
 
 		var committed atomic.Bool
-		invocation := newChosenExecution(func(string) {})
+		invocation := newChosenExecution(func(reason string, started func()) {})
 		coord := invocation.coordinator
 		manager, requestedExecutor, _ := startBlockPerNodeRebootManager(
 			context.Background(), env.journal, client, bpnTestNodeName, "cfg", "ns",
@@ -3203,7 +3211,7 @@ func TestBlockPerNodeRequestedOrdinaryShutdownTiming(t *testing.T) {
 
 		env := newBpnRequestedEnv(t, false)
 		shared := blockpernode.NewChoiceState()
-		invocation := newChosenExecution(func(string) {})
+		invocation := newChosenExecution(func(reason string, started func()) {})
 		coord := invocation.coordinator
 		env.executor.Invocation = coord
 		env.executor.UseChoiceState(shared)
@@ -3297,7 +3305,7 @@ func TestBlockPerNodeRequestedOrdinaryShutdownTiming(t *testing.T) {
 
 		env := newBpnRequestedEnv(t, false)
 		shared := blockpernode.NewChoiceState()
-		invocation := newChosenExecution(func(string) {})
+		invocation := newChosenExecution(func(reason string, started func()) {})
 		coord := invocation.coordinator
 		env.executor.Invocation = coord
 		env.executor.UseChoiceState(shared)
@@ -3376,7 +3384,7 @@ func TestBlockPerNodeRequestedShutdownAdmission(t *testing.T) {
 		}
 		fresh := env.replacement(t)
 		shared := blockpernode.NewChoiceState()
-		invocation := newChosenExecution(func(string) {})
+		invocation := newChosenExecution(func(reason string, started func()) {})
 		coord := invocation.coordinator
 		fresh.executor.Invocation = coord
 		fresh.executor.UseChoiceState(shared)
@@ -3416,23 +3424,23 @@ func TestBlockPerNodeRequestedShutdownAdmission(t *testing.T) {
 		}
 	})
 
-	t.Run("an expiring caller transfer keeps the one-snapshot decision preserved", func(t *testing.T) {
-		// F45, review round 8: the caller ADMITS and parks before its
-		// proof. The drain expires against it - the outcome expressrule
-		// requires handling. The released caller then transfers
-		// caller-to-pin across the exact span where the previous
-		// rounds' separate samples could read both terms absent. The
-		// one-snapshot decision stays preserved at every observation:
-		// before the transfer through the caller term, DURING the
-		// transfer through whichever term holds, and after it through
-		// the retained pin.
+	t.Run("an expiring caller transfer keeps protection only for real proof", func(t *testing.T) {
+		// The caller ADMITS and parks before any proof, and the drain
+		// expires against it. Before its proof exists the parked caller
+		// carries no decision: after the seal it cannot retain a choice,
+		// so the exit's DECIDED read disarms instead of leaving an armed,
+		// unfed device to reset an undecided host (design 5.4). The
+		// conservative PRE-DRAIN snapshot still counts the caller (F45),
+		// and the moment the released caller acquires strict same-boot
+		// proof - a journal-durable choice of THIS boot - its pin is a
+		// decided term and the decision preserves through it.
 		env := newBpnRequestedEnv(t, true)
 		if _, err := env.execute(newBpnRequestedFixtures()); err != nil {
 			t.Fatal(err)
 		}
 		fresh := env.replacement(t)
 		shared := blockpernode.NewChoiceState()
-		invocation := newChosenExecution(func(string) {})
+		invocation := newChosenExecution(func(reason string, started func()) {})
 		coord := invocation.coordinator
 		fresh.executor.Invocation = coord
 		fresh.executor.UseChoiceState(shared)
@@ -3463,30 +3471,48 @@ func TestBlockPerNodeRequestedShutdownAdmission(t *testing.T) {
 		if coord.ResolveRecoveryCallers(100 * time.Millisecond) {
 			t.Fatal("the drain completed against a parked caller - the gate failed")
 		}
-		// The decision before the transfer: the callers term holds.
-		if !blockPerNodeShutdownPreserved(&fresh.host.committed, coord) {
-			t.Fatal("the expiring caller lost protection before its transfer (F45)")
+		// The pre-drain one-snapshot: the callers term still counts.
+		if !coord.ShutdownProtection() {
+			t.Fatal("the pre-drain snapshot lost the registered caller (F45)")
+		}
+		// The exit's decided read: a choiceless parked caller disarms.
+		if blockPerNodeShutdownPreserved(&fresh.host.committed, coord) {
+			t.Fatal("a choiceless unresolved caller kept the decided watchdog armed")
 		}
 
-		// Concurrent one-snapshot samples run ACROSS the transfer and
-		// must never read false.
+		// The release acquires the strict same-boot proof: the pin is a
+		// decided term, and the decided snapshot preserves from the pin
+		// onward - across the sealed refusal and out of the resolved
+		// caller.
+		close(gate)
+		pinDeadline := time.Now().Add(5 * time.Second)
+		for !coord.RecoveryInFlight() && time.Now().Before(pinDeadline) {
+			select {
+			case <-resumeDone:
+				t.Fatal("the caller resolved without ever pinning its strict proof")
+			default:
+				time.Sleep(time.Millisecond)
+			}
+		}
+		if !coord.RecoveryInFlight() {
+			t.Fatal("the released caller never pinned its strict same-boot proof")
+		}
 		sampling := make(chan struct{})
 		samples := make(chan bool, 64)
 		go func() {
 			defer close(sampling)
 			for i := 0; i < 32; i++ {
-				samples <- blockPerNodeShutdownPreserved(&fresh.host.committed, coord)
+				samples <- coord.ShutdownProtectionDecided()
 				time.Sleep(2 * time.Millisecond)
 			}
 		}()
-		close(gate)
 		if outcome := <-resumeDone; outcome != blockpernode.RequestedHeld {
 			t.Fatalf("outcome = %s; the sealed shutdown must refuse the retention", outcome)
 		}
 		<-sampling
 		for i := 0; i < 32; i++ {
 			if !<-samples {
-				t.Fatal("a one-snapshot sample across the caller-to-pin transfer read false (F45)")
+				t.Fatal("a decided sample read false across the pin's retention")
 			}
 		}
 		// After the transfer: the retained pin holds.
@@ -3497,7 +3523,131 @@ func TestBlockPerNodeRequestedShutdownAdmission(t *testing.T) {
 			t.Fatal("the sealed refusal dropped the pin (F41)")
 		}
 		if !blockPerNodeShutdownPreserved(&fresh.host.committed, coord) {
-			t.Fatal("the one-snapshot decision lost the retained pin (F45)")
+			t.Fatal("the decided snapshot lost the retained pin")
 		}
+	})
+}
+
+// The invocation's exit barrier releases only at the ADAPTER'S OWN start
+// acknowledgment: while the chosen adapter is descheduled between the
+// goroutine's entry and its first command, the mark stays held and the
+// owner's exit cannot finish and drop the reboot. An adapter that returns
+// without acting releases the barrier through its immediate acknowledgment.
+func TestChosenExecutionBarrierWaitsForTheAcknowledgedStart(t *testing.T) {
+	t.Run("an unacknowledged adapter holds the exit", func(t *testing.T) {
+		adapterEntered := make(chan struct{})
+		acknowledge := make(chan struct{})
+		invocation := newChosenExecution(func(reason string, started func()) {
+			close(adapterEntered)
+			<-acknowledge // the adapter runs but has not started a command
+			started()
+		})
+		if !invocation.coordinator.RegisterPending() {
+			t.Fatal("the mark did not register")
+		}
+		invocation.start("requested reboot for remediation barrier")
+		<-adapterEntered
+		if !invocation.coordinator.HasPending() {
+			t.Fatal("the barrier released before the acknowledged start")
+		}
+		exitDone := make(chan struct{})
+		go func() {
+			defer close(exitDone)
+			invocation.coordinator.Wait()
+		}()
+		select {
+		case <-exitDone:
+			t.Fatal("the owner exit passed an unacknowledged invocation")
+		case <-time.After(150 * time.Millisecond):
+		}
+		close(acknowledge)
+		select {
+		case <-exitDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the owner exit never passed the acknowledged invocation")
+		}
+	})
+
+	t.Run("an adapter that returns without acting releases the barrier", func(t *testing.T) {
+		invocation := newChosenExecution(func(reason string, started func()) {
+			// A reset-disabled adapter never runs a command.
+		})
+		if !invocation.coordinator.RegisterPending() {
+			t.Fatal("the mark did not register")
+		}
+		invocation.start("requested reboot for remediation no-op")
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			invocation.coordinator.Wait()
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the exit stranded on an adapter that will never act")
+		}
+	})
+}
+
+// The exit path's watchdog decision, taken after the bounded caller drain
+// and the feeder join: only DECIDED protection keeps the device armed. A
+// still-registered choiceless caller no longer pins the close path - after
+// the seal it cannot retain a choice, so an armed unfed device would reset
+// a host nobody decided to reboot (design 5.4: a planned stop disarms).
+// Real decisions - the request latch, the standby, a strict proof pin, or
+// the committed flag - still keep the watchdog.
+func TestShutdownDecisionIgnoresChoicelessCallers(t *testing.T) {
+	var committed atomic.Bool
+
+	t.Run("no protection disarms", func(t *testing.T) {
+		if blockPerNodeShutdownPreserved(&committed, nil) {
+			t.Fatal("an ordinary shutdown without decisions preserved the watchdog")
+		}
+	})
+
+	t.Run("a still-registered choiceless caller does not count", func(t *testing.T) {
+		coordinator := blockpernode.NewInvocationCoordinator()
+		if !coordinator.MarkRecoveryCaller() {
+			t.Fatal("admission must succeed before any seal")
+		}
+		defer coordinator.ClearRecoveryCaller()
+		// The conservative pre-drain snapshot still sees protection (F45).
+		if !coordinator.ShutdownProtection() {
+			t.Fatal("the pre-drain snapshot lost the registered caller")
+		}
+		if blockPerNodeShutdownPreserved(&committed, coordinator) {
+			t.Fatal("a choiceless unresolved caller kept the watchdog armed")
+		}
+	})
+
+	t.Run("decided terms keep the watchdog", func(t *testing.T) {
+		t.Run("committed flag", func(t *testing.T) {
+			committed.Store(true)
+			defer committed.Store(false)
+			if !blockPerNodeShutdownPreserved(&committed, nil) {
+				t.Fatal("the committed reset lost its watchdog fallback")
+			}
+		})
+		t.Run("preserved latch", func(t *testing.T) {
+			coordinator := blockpernode.NewInvocationCoordinator()
+			coordinator.MarkPreservedIfOpen()
+			if !blockPerNodeShutdownPreserved(&committed, coordinator) {
+				t.Fatal("a claimed choice lost its watchdog protection")
+			}
+		})
+		t.Run("strict proof pin", func(t *testing.T) {
+			coordinator := blockpernode.NewInvocationCoordinator()
+			coordinator.MarkRecoveryInFlight()
+			if !blockPerNodeShutdownPreserved(&committed, coordinator) {
+				t.Fatal("a proven same-boot recovery lost its pin protection")
+			}
+		})
+		t.Run("autonomous standby", func(t *testing.T) {
+			coordinator := blockpernode.NewInvocationCoordinator()
+			coordinator.MarkAutonomousStandby()
+			if !blockPerNodeShutdownPreserved(&committed, coordinator) {
+				t.Fatal("the autonomous standby lost its protection")
+			}
+		})
 	})
 }

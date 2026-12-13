@@ -579,11 +579,17 @@ func TestRequestedHistoryContract(t *testing.T) {
 		if err := os.Remove(journal.Path()); err != nil {
 			t.Fatal(err)
 		}
-		// The identical choice restores through initialization: the
-		// combined update finds the restored identical entry and keeps
-		// the no-change behavior.
+		// The identical choice restores through the completed single
+		// write: the initialization IS the save (the first durable
+		// write carries the complete choice), so the restored-identical
+		// call completes as a save rather than reporting a no-change it
+		// did not find. The identical replay on the now-existing
+		// document keeps its no-change behavior.
+		if err := journal.SaveRequestedDecision(context.Background(), earlier, hooks); err != nil {
+			t.Fatalf("an identical restored choice err = %v, want the completed save", err)
+		}
 		if err := journal.SaveRequestedDecision(context.Background(), earlier, hooks); !errors.Is(err, nodestate.ErrNoChange) {
-			t.Fatalf("an identical restored choice err = %v, want ErrNoChange", err)
+			t.Fatalf("the restored choice's replay = %v, want ErrNoChange on the existing document", err)
 		}
 		fresh, err := NewJournal(journal.dir)
 		if err != nil {
@@ -976,6 +982,77 @@ func TestAbsentHistoryPreservesCachedAccounting(t *testing.T) {
 		})
 		if err == nil {
 			t.Fatal("a budget write over an unsupported cached payload must refuse (F33)")
+		}
+	})
+}
+
+// The first durable write of an absent-history initialization is COMPLETE:
+// the chosen request's retained key lands with the marker and accounting in
+// one write, without relying on the optional retained hook the caller may
+// omit. A conflicting cached retained record refuses BEFORE anything is
+// written, exactly as an existing-file write would.
+func TestAbsentInitializationWritesTheCompleteChoice(t *testing.T) {
+	t.Run("no retained hook still persists the chosen request", func(t *testing.T) {
+		journal := requestedTestJournal(t) // absent file, no cached history
+		chosen := requestedTestState("cr-l")
+		hooks, _ := requestedAccountingHooks(emptyAccounting())
+		hooks.Retained = nil // the optional hook is omitted entirely
+		if err := journal.SaveRequestedDecision(context.Background(), chosen, hooks); err != nil {
+			t.Fatalf("the complete first write failed without any retained hook: %v", err)
+		}
+		fresh, err := NewJournal(journal.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		arming, err := fresh.ReadRequestedHistory(context.Background(), "cr-l", "node-uid", "config-uid")
+		if err != nil || arming == nil {
+			t.Fatalf("the first write left the request unprovable: (%v, %v)", arming, err)
+		}
+	})
+
+	t.Run("a fresh absent-history save completes as a fresh save", func(t *testing.T) {
+		journal := requestedTestJournal(t)
+		hooks, _ := requestedAccountingHooks(emptyAccounting())
+		err := journal.SaveRequestedDecision(context.Background(), requestedTestState("cr-fresh"), hooks)
+		if err != nil {
+			t.Fatalf("a fresh deliberate initialization must complete, not report no-change: %v", err)
+		}
+		// The identical replay on the now-existing document remains a
+		// no-change.
+		if err := journal.SaveRequestedDecision(context.Background(), requestedTestState("cr-fresh"), hooks); !errors.Is(err, nodestate.ErrNoChange) {
+			t.Fatalf("the replay = %v, want the no-change", err)
+		}
+	})
+
+	t.Run("a conflicting cached retained record refuses before the first write", func(t *testing.T) {
+		journal := requestedTestJournal(t)
+		// lastTrusted holds an EARLIER record for the same request; the
+		// file vanished after this process read it.
+		stale := requestedTestState("cr-conflict")
+		stale.BeforeBootID = "aaaaaaaa-1111-2222-3333-444444444444"
+		cached := &nodestate.Document{}
+		cached.Agent.Extra = map[string]string{RequestedKey("cr-conflict"): stale.String()}
+		journal.rememberTrusted(cached)
+		chosen := requestedTestState("cr-conflict")
+		hooks, _ := requestedAccountingHooks(emptyAccounting())
+		err := journal.SaveRequestedDecision(context.Background(), chosen, hooks)
+		if !errors.Is(err, ErrRequestedConflict) {
+			t.Fatalf("the save = %v, want the retained-record conflict", err)
+		}
+		if _, statErr := os.Stat(journal.Path()); statErr == nil {
+			t.Fatal("the refused initialization left a durable document behind")
+		}
+	})
+
+	t.Run("a matching cached retained record initializes as a fresh save", func(t *testing.T) {
+		journal := requestedTestJournal(t)
+		chosen := requestedTestState("cr-match")
+		cached := &nodestate.Document{}
+		cached.Agent.Extra = map[string]string{RequestedKey("cr-match"): chosen.String()}
+		journal.rememberTrusted(cached)
+		hooks, _ := requestedAccountingHooks(emptyAccounting())
+		if err := journal.SaveRequestedDecision(context.Background(), chosen, hooks); err != nil {
+			t.Fatalf("a cached record matching the choice must initialize cleanly: %v", err)
 		}
 	})
 }

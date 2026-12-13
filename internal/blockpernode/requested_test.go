@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/medik8s/common/pkg/nodestate"
+	"github.com/medik8s/common/pkg/nodestate/nodestatetest"
 
 	"github.com/medik8s/storage-based-remediation/v5/internal/bootunit"
 	"github.com/medik8s/storage-based-remediation/v5/internal/budget"
@@ -2164,4 +2165,215 @@ func TestStandbyAndCallerHandoffs(t *testing.T) {
 			t.Fatal("a stray clear corrupted the caller counter")
 		}
 	})
+}
+
+// A reset-disabled executor never retains a NEW requested choice: no feed
+// stop, no committed flag, no software invocation. A proven same-boot
+// continuation still resumes - a resume is a continuation of an already
+// made decision, not a new action the operator disabled.
+func TestRequestedExecutorResetDisabled(t *testing.T) {
+	newCase := func() *requestedExecutorHarness {
+		h := newRequestedExecutorHarness(t)
+		h.executor.ResetDisabled = true
+		return h
+	}
+
+	t.Run("new choice held", func(t *testing.T) {
+		h := newCase()
+		outcome, err := h.executor.Execute(context.Background(), h.callbacks("", true))
+		if outcome != RequestedHeld || err != nil {
+			t.Fatalf("outcome=%v err=%v; want Held", outcome, err)
+		}
+		if h.stopFeedCount() != 0 || h.committedCount() != 0 || len(h.rebootCalls()) != 0 {
+			t.Fatalf("held choice acted: feeds=%d committed=%d reboots=%v",
+				h.stopFeedCount(), h.committedCount(), h.rebootCalls())
+		}
+		if h.chosenRecord() != nil {
+			t.Fatal("a reset-disabled executor retained a chosen attempt")
+		}
+	})
+
+	t.Run("proven same-boot resume continues", func(t *testing.T) {
+		h := newRequestedExecutorHarness(t)
+		h.executor.ResetDisabled = true
+		// The journal proves a choice recorded in the CURRENT boot, and the
+		// CR field agrees: the comparison selects the resume row before any
+		// new-choice gate.
+		chosen := bootunit.ArmingState{Version: 1, Phase: bootunit.PhaseArmed,
+			NodeUID: testRequestedNodeUID, ConfigUID: testRequestedConfigUID,
+			IncidentID: testRequestedCRUID, BeforeBootID: testRequestedBoot, Source: bootunit.SourceRequested}
+		if err := h.history.SaveRequestedDecision(context.Background(), chosen); err != nil {
+			t.Fatal(err)
+		}
+		outcome, err := h.executor.Execute(context.Background(), h.callbacks(testRequestedBoot, true))
+		if outcome != RequestedResumed || err != nil {
+			t.Fatalf("outcome=%v err=%v; want Resumed", outcome, err)
+		}
+		if h.stopFeedCount() != 1 {
+			t.Fatalf("resumed choice feeds=%d; want the withheld feeds", h.stopFeedCount())
+		}
+		if len(h.rebootCalls()) != 0 {
+			t.Fatalf("resume invoked software: %v", h.rebootCalls())
+		}
+	})
+}
+
+// The no-writer continuation row (the CR already names the current boot and
+// no retained record exists) must not act on the permission facts taken
+// BEFORE the journal history wait: the live gates are re-read after the
+// wait, and a request that stopped being permitted - or whose recorded
+// evidence changed - holds instead of rebooting.
+func TestRequestedExecutorNoWriterPathRevalidates(t *testing.T) {
+	outcomeOf := func(second RequestedLiveFacts, secondErr error) (RequestedOutcome, *requestedExecutorHarness) {
+		h := newRequestedExecutorHarness(t)
+		calls := 0
+		cb := RequestedCallbacks{
+			LiveChecks: func(context.Context) (RequestedLiveFacts, error) {
+				calls++
+				if calls == 1 {
+					return RequestedLiveFacts{CRUID: testRequestedCRUID,
+						NodeUID: testRequestedNodeUID, ConfigUID: testRequestedConfigUID,
+						BeforeBootID: testRequestedBoot, Permitted: true}, nil
+				}
+				return second, secondErr
+			},
+			WriteBeforeBootID: func(context.Context, string, string) BootIDWriteResult {
+				t.Fatal("the no-writer row must not invoke the writer")
+				return BootIDWriteFailed
+			},
+			Report: func(eventType, reason, message string) {
+				h.mu.Lock()
+				h.events = append(h.events, reason+": "+message)
+				h.mu.Unlock()
+			},
+		}
+		outcome, err := h.executor.Execute(context.Background(), cb)
+		if err != nil && secondErr == nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		return outcome, h
+	}
+
+	t.Run("fresh permission proceeds", func(t *testing.T) {
+		outcome, h := outcomeOf(RequestedLiveFacts{CRUID: testRequestedCRUID,
+			NodeUID: testRequestedNodeUID, ConfigUID: testRequestedConfigUID,
+			BeforeBootID: testRequestedBoot, Permitted: true}, nil)
+		if outcome != RequestedExecuted {
+			t.Fatalf("outcome=%v; want Executed", outcome)
+		}
+		if len(h.rebootCalls()) != 1 {
+			t.Fatalf("reboots=%v; want the single chosen invocation", h.rebootCalls())
+		}
+	})
+
+	t.Run("permission lost during the history wait holds", func(t *testing.T) {
+		outcome, h := outcomeOf(RequestedLiveFacts{CRUID: testRequestedCRUID,
+			NodeUID: testRequestedNodeUID, ConfigUID: testRequestedConfigUID,
+			BeforeBootID: testRequestedBoot, Permitted: false}, nil)
+		if outcome != RequestedHeld {
+			t.Fatalf("outcome=%v; want Held", outcome)
+		}
+		if len(h.rebootCalls()) != 0 || h.committedCount() != 0 {
+			t.Fatalf("stale-permission choice acted: reboots=%v committed=%d", h.rebootCalls(), h.committedCount())
+		}
+	})
+
+	t.Run("read error during the re-check holds", func(t *testing.T) {
+		outcome, h := outcomeOf(RequestedLiveFacts{}, errors.New("the live checks could not run"))
+		if outcome != RequestedHeld {
+			t.Fatalf("outcome=%v; want Held", outcome)
+		}
+		if len(h.rebootCalls()) != 0 {
+			t.Fatalf("reboots=%v; a read error must hold", h.rebootCalls())
+		}
+	})
+
+	t.Run("changed original evidence holds", func(t *testing.T) {
+		outcome, h := outcomeOf(RequestedLiveFacts{CRUID: testRequestedCRUID,
+			NodeUID: testRequestedNodeUID, ConfigUID: testRequestedConfigUID,
+			BeforeBootID: testEarlierBoot, Permitted: true}, nil)
+		if outcome != RequestedHeld {
+			t.Fatalf("outcome=%v; want Held on changed evidence", outcome)
+		}
+		if len(h.rebootCalls()) != 0 {
+			t.Fatalf("reboots=%v; changed evidence must re-decide, not act", h.rebootCalls())
+		}
+	})
+}
+
+// A recording that sent NO update and spent NO budget is retryable, not the
+// three-write exception: the choice holds and nothing invokes.
+func TestRequestedExecutorRetryableRecordingHolds(t *testing.T) {
+	h := newRequestedExecutorHarness(t)
+	retry := BootIDWriteRetry
+	h.writeResult = &retry
+	outcome, err := h.executor.Execute(context.Background(), h.callbacks("", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome != RequestedHeld {
+		t.Fatalf("outcome=%v; want Held for an unspent recording", outcome)
+	}
+	if h.chosenRecord() != nil || h.stopFeedCount() != 0 || len(h.rebootCalls()) != 0 {
+		t.Fatalf("retryable recording acted: choice=%v feeds=%d reboots=%v",
+			h.chosenRecord(), h.stopFeedCount(), h.rebootCalls())
+	}
+	// The next pass with a working writer proceeds normally.
+	h.writeResult = nil
+	if outcome, err := h.executor.Execute(context.Background(), h.callbacks("", true)); err != nil || outcome != RequestedExecuted {
+		t.Fatalf("retry pass outcome=%v err=%v; want Executed", outcome, err)
+	}
+	if len(h.rebootCalls()) != 1 {
+		t.Fatalf("reboots=%v; want the single chosen invocation after retry", h.rebootCalls())
+	}
+}
+
+// The autonomous arming marker is durable BEFORE the budget charge runs:
+// the charge's ledger-change wrapper asynchronously kicks the budget mirror,
+// whose admitted write would otherwise occupy the journal's single admission
+// slot microseconds before the marker write and refuse it busy - losing the
+// committed decision's recovery record on a perfectly healthy journal.
+// Structurally: marker-then-charge means no mirror the charge starts, no
+// matter how it is scheduled, can ever displace the already-durable marker.
+func TestAutoCommitWritesItsMarkerBeforeTheChargeRuns(t *testing.T) {
+	journal, err := bootunit.NewJournal(nodestatetest.TempStateDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger := budget.NewLedger(nil, nil)
+	reboots := []string{}
+	manager := &RebootManager{
+		Journal:     journal,
+		NodeUID:     testRequestedNodeUID,
+		ConfigUID:   testRequestedConfigUID,
+		BootID:      func() string { return testRequestedBoot },
+		NewIncident: func() (string, error) { return "incident-mirror-1", nil },
+		NewEpoch:    func() (string, error) { return "local-epoch-1", nil },
+		Log:         logr.Discard(),
+		Reboot:      func(reason string) { reboots = append(reboots, reason) },
+		Ledger:      ledger,
+		// The wrapper models the host owner's charge transition and asserts
+		// the recovery-critical ordering: the marker is already durable
+		// when the charge - and everything the charge can kick - begins.
+		LedgerChange: func(op func()) {
+			marker, merr := journal.ReadArmingState(context.Background())
+			if merr != nil || marker == nil {
+				t.Errorf("the charge ran before the arming marker was durable: (%v, %v)", marker, merr)
+			}
+			op()
+		},
+	}
+	if err := manager.Commit(context.Background(), "combined outage"); err != nil {
+		t.Fatal(err)
+	}
+	if len(reboots) != 1 || !manager.Committed() {
+		t.Fatalf("reboots=%v committed=%v; the commit must complete", reboots, manager.Committed())
+	}
+	marker, err := journal.ReadArmingState(context.Background())
+	if err != nil || marker == nil {
+		t.Fatalf("the arming marker = (%v, %v)", marker, err)
+	}
+	if marker.IncidentID != "incident-mirror-1" || marker.Source != bootunit.SourceAutonomous {
+		t.Fatalf("marker = %+v, want the committed autonomous decision", *marker)
+	}
 }

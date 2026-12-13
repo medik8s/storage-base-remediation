@@ -264,6 +264,10 @@ type bpnRequestedEnv struct {
 	hooks      *bootunit.RequestedSaveHooks
 	bootMu     sync.Mutex
 	boot       string
+	// resetDisabled selects the --reboot-method=none wiring for the
+	// environment's executor: false in every default environment, true in
+	// the dedicated reset-disabled specs.
+	resetDisabled bool
 }
 
 // bpnRequestedHost records the host owner's observable actions.
@@ -273,6 +277,12 @@ type bpnRequestedHost struct {
 	reboots   []string
 	resumed   []*bootunit.ArmingState
 	committed atomic.Bool
+}
+
+func (h *bpnRequestedHost) feedCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.stopFeed
 }
 
 func (h *bpnRequestedHost) rebootCount() int {
@@ -409,7 +419,7 @@ func (e *bpnRequestedEnv) wireWithJournalAndRecovered(journal *bootunit.Journal,
 	e.ledger = ledger
 	e.accounting = accounting
 	executor := newBlockPerNodeRequestedExecutor(journal, ledger, accounting,
-		nil, &e.host.committed, nil, nil, logr.Discard())
+		nil, &e.host.committed, nil, nil, e.resetDisabled, logr.Discard())
 	e.executor = executor
 	e.installRecordingCallbacks()
 	if history, ok := executor.History.(*blockPerNodeRequestedHistory); ok {
@@ -425,7 +435,7 @@ func (e *bpnRequestedEnv) wireMemoryOnly() {
 	e.ledger = ledger
 	e.accounting = accounting
 	executor := newBlockPerNodeRequestedExecutor(nil, ledger, accounting,
-		nil, &e.host.committed, nil, nil, logr.Discard())
+		nil, &e.host.committed, nil, nil, e.resetDisabled, logr.Discard())
 	e.executor = executor
 	e.installRecordingCallbacks()
 }
@@ -493,5 +503,24 @@ func bpnIOEntry() nodestate.IOEntry {
 func bpnConditionEntry() nodestate.ConditionEntry {
 	return nodestate.ConditionEntry{
 		Type: bootunit.StorageUnhealthyConditionType, Status: "False", Reason: "StorageRecovered",
+	}
+}
+
+// The factory carries the reset-disabled deployment selection
+// (--reboot-method=none) into the executor, mirroring the autonomous
+// manager's DetectOnly wiring: the requested path must honor the same
+// operator setting.
+func TestRequestedExecutorFactoryCarriesResetDisabled(t *testing.T) {
+	ledger, accounting := newBlockPerNodeLedger(nil, nil, bpnRequestedNodeUID, logr.Discard())
+	committed := &atomic.Bool{}
+	disabled := newBlockPerNodeRequestedExecutor(nil, ledger, accounting,
+		nil, committed, nil, nil, true, logr.Discard())
+	if !disabled.ResetDisabled {
+		t.Fatal("a reset-disabled deployment built an enabled requested executor")
+	}
+	enabled := newBlockPerNodeRequestedExecutor(nil, ledger, accounting,
+		nil, committed, nil, nil, false, logr.Discard())
+	if enabled.ResetDisabled {
+		t.Fatal("an enabled deployment built a reset-disabled requested executor")
 	}
 }
