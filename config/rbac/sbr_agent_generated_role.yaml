@@ -72,6 +72,12 @@ rules:
 - apiGroups:
   - storage-based-remediation.medik8s.io
   resources:
+  - storagebasedremediations/finalizers
+  verbs:
+  - patch
+- apiGroups:
+  - storage-based-remediation.medik8s.io
+  resources:
   - storagebasedremediations/status
   verbs:
   - get

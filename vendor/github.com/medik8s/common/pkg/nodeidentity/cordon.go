@@ -66,8 +66,22 @@ func (c *Client) PatchUnschedulableWithAnnotations(ctx context.Context, unschedu
 	return c.patchUnschedulableAtVersion(ctx, unschedulable, "", annotations)
 }
 
-// patchUnschedulableAtVersion lets diagnostic cleanup condition its write on
-// the exact snapshot it checked. Runtime Cordon/Uncordon remain UID-guarded.
+// PatchUnschedulableWithAnnotationsAtVersion is
+// PatchUnschedulableWithAnnotations with a snapshot precondition added: the
+// write lands only if the Node still carries both the configured UID and the
+// supplied resourceVersion. Pass the resourceVersion of the exact snapshot
+// the decision was derived from. A Node touched after that snapshot fails
+// the write with ErrConflict, and nothing changes — the caller must re-read
+// the Node and reconsider whether the cordon is still warranted before it
+// retries. See PatchUnschedulableWithAnnotations for the one-write guarantee
+// of cordon plus annotations and the annotation merge semantics.
+func (c *Client) PatchUnschedulableWithAnnotationsAtVersion(ctx context.Context, unschedulable bool, rv string, annotations map[string]string) (*Node, error) {
+	return c.patchUnschedulableAtVersion(ctx, unschedulable, rv, annotations)
+}
+
+// patchUnschedulableAtVersion lets diagnostic cleanup and the exported
+// AtVersion variant condition their write on the exact snapshot they checked.
+// Runtime Cordon/Uncordon remain UID-guarded.
 func (c *Client) patchUnschedulableAtVersion(ctx context.Context, unschedulable bool, rv string, annotations map[string]string) (*Node, error) {
 	var p unschedulablePatch
 	p.Metadata.UID = c.cfg.ExpectedUID

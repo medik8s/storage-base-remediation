@@ -23,6 +23,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/medik8s/storage-based-remediation/v5/internal/bootunit"
 )
 
 const (
@@ -391,4 +393,95 @@ func TestRelease(t *testing.T) {
 			node:   nodeWith(false),
 		},
 	}, (*Record).release)
+}
+
+// Every case releases crA through releasePreservingKeyedCordon. A keyed
+// cordon is the rejoin protocol's, whatever CR bookkeeping says, so the
+// release clears the owner entry but never the cordon the key explains. The
+// release must leave the boot key exactly as the case seeded it, value
+// included: an empty value still counts as present.
+func TestReleasePreservingKeyedCordon(t *testing.T) {
+	tests := []struct {
+		name string
+
+		record   Record
+		node     *corev1.Node
+		keyed    bool
+		keyValue string
+
+		wantRecord        Record
+		wantUnschedulable bool
+		wantTaints        []corev1.Taint
+	}{
+		{
+			name:              "the CR owns the cordon beside the boot key",
+			record:            Record{CordonOwnerUID: crA},
+			node:              nodeWith(true),
+			keyed:             true,
+			keyValue:          "incident-1",
+			wantTaints:        []corev1.Taint{},
+			wantUnschedulable: true,
+		},
+		{
+			name:       "without the boot key the cordon is released as usual",
+			record:     Record{CordonOwnerUID: crA},
+			node:       nodeWith(true),
+			wantTaints: []corev1.Taint{},
+		},
+		{
+			name:              "a boot key with the empty value still keeps the cordon",
+			record:            Record{CordonOwnerUID: crA},
+			node:              nodeWith(true),
+			keyed:             true,
+			wantTaints:        []corev1.Taint{},
+			wantUnschedulable: true,
+		},
+		{
+			name:              "the exact taint is released beside the boot key",
+			record:            Record{CordonOwnerUID: crA, OOSOwnerUID: crA},
+			node:              nodeWith(true, otherTaint, outOfServiceTaint),
+			keyed:             true,
+			keyValue:          "incident-1",
+			wantTaints:        []corev1.Taint{otherTaint},
+			wantUnschedulable: true,
+		},
+		{
+			name:              "the cordon of another CR keeps its owner and the boot key",
+			record:            Record{CordonOwnerUID: crB},
+			node:              nodeWith(true),
+			keyed:             true,
+			keyValue:          "incident-1",
+			wantRecord:        Record{CordonOwnerUID: crB},
+			wantTaints:        []corev1.Taint{},
+			wantUnschedulable: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.keyed {
+				if tt.node.Annotations == nil {
+					tt.node.Annotations = map[string]string{}
+				}
+				tt.node.Annotations[bootunit.RejoinCordonAnnotation] = tt.keyValue
+			}
+			record := tt.record
+			if err := releasePreservingKeyedCordon(&record, tt.node, crA); err != nil {
+				t.Fatalf("releasePreservingKeyedCordon: %v", err)
+			}
+			if record != tt.wantRecord {
+				t.Errorf("record = %+v, want %+v", record, tt.wantRecord)
+			}
+			if got := tt.node.Spec.Unschedulable; got != tt.wantUnschedulable {
+				t.Errorf("unschedulable = %v, want %v", got, tt.wantUnschedulable)
+			}
+			if got := tt.node.Spec.Taints; !sameTaints(got, tt.wantTaints) {
+				t.Errorf("taints = %v, want %v", got, tt.wantTaints)
+			}
+			gotKey, keyed := tt.node.Annotations[bootunit.RejoinCordonAnnotation]
+			if keyed != tt.keyed || keyed && gotKey != tt.keyValue {
+				t.Errorf("boot key = %q, present %v; want it as it was seeded: %q, present %v",
+					gotKey, keyed, tt.keyValue, tt.keyed)
+			}
+		})
+	}
 }

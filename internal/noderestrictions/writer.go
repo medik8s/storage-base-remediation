@@ -30,6 +30,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
+
+	"github.com/medik8s/storage-based-remediation/v5/internal/bootunit"
 )
 
 var (
@@ -146,25 +148,149 @@ func (w Writer) Release(ctx context.Context, nodeName string, nodeUID, crUID typ
 	return w.update(ctx, nodeName, nodeUID, crUID, check, (*Record).release)
 }
 
-// update runs one operation: apply changes the Node and its record for the
+// ReleaseOrphaned removes the bookkeeping that the CR with UID crUID owns,
+// and its owners, while a keyed cordon of the boot unit stays in place. It
+// serves every release that may not remove the boot unit's key: the orphan
+// route for owner UIDs whose CR no longer exists, and the non-applicable
+// deleting request - pending behind an older one, or with its target
+// annotation moved away. The keyed cordon carries no CR owner UID: it
+// belongs to the rejoin protocol, which releases it after sustained health
+// when no CR claims the Node. That
+// rejoin release applies to a nonempty key value only: a key with an empty
+// value stays under the known rejoin deferral. The release therefore clears
+// a stale cordon owner but preserves spec.unschedulable while the boot key
+// is present - the key counts as present whatever its value is. A Node
+// without the key is uncordoned exactly as Release does, and the taint
+// follows Release too: an owned exact taint is removed, a taint of another
+// CR stays with its owner.
+func (w Writer) ReleaseOrphaned(ctx context.Context, nodeName string, nodeUID, crUID types.UID, check Eligible) error {
+	return w.update(ctx, nodeName, nodeUID, crUID, check, releasePreservingKeyedCordon)
+}
+
+// The episode operations apply the current-episode assumption: an unreadable
+// ownership record is treated as a leftover of a previous episode. Only a
+// live eligible episode write may use them - the caller's eligibility check
+// keeps holding the episode to its live gates - and they never relax the UID
+// or resourceVersion preconditions. The boolean result reports a confirmed
+// write that replaced an unreadable record with the current episode's
+// readable record. The strict operations above keep rejecting unreadable
+// records, so every other caller - the local paths and the orphan release -
+// keeps its behavior.
+
+// CordonForEpisode cordons the Node for the current episode. When the
+// ownership record is unreadable, the write first replaces it with the
+// current episode's record: a cordon the Node carries and an exact
+// OutOfService taint become this CR's, and the permitted cordon follows
+// under the remaining live gates. A missing annotation is not an unreadable
+// one, so an unowned cordon stays unclaimed.
+func (w Writer) CordonForEpisode(
+	ctx context.Context, nodeName string, nodeUID, crUID types.UID, check Eligible,
+) (bool, error) {
+	return w.updateAssumed(ctx, nodeName, nodeUID, crUID, check, true, (*Record).cordon)
+}
+
+// AddOutOfServiceTaintForEpisode adds the exact OutOfService taint for the
+// current episode, replacing an unreadable ownership record as
+// CordonForEpisode does. A taint with the same key and effect and another
+// value stays, and ErrTaintConflict is returned: the assumption never
+// converts a taint it did not add.
+func (w Writer) AddOutOfServiceTaintForEpisode(
+	ctx context.Context, nodeName string, nodeUID, crUID types.UID, check Eligible,
+) (bool, error) {
+	return w.updateAssumed(ctx, nodeName, nodeUID, crUID, check, true, (*Record).addOutOfServiceTaint)
+}
+
+// ReleaseForEpisode removes the restrictions that the current episode's
+// deleting CR owns - or, for an unreadable record, the cordon and the exact
+// OutOfService taint the Node carries under the current-episode assumption -
+// and the boot unit's keyed cordon. The caller must first establish live
+// that this deleting CR is the request that would act on the Node: the keyed
+// cordon and its key change in the same conditional write as the CR-owned
+// restrictions, and a readable cordon owner of another CR keeps the cordon,
+// its record, the boot key, and the condition with it. The key counts as
+// present whatever its value is, and a keyed cordon without a cordon owner
+// is the boot unit's own: the episode release removes cordon and key
+// together instead of leaving an unexplained keyed cordon behind.
+func (w Writer) ReleaseForEpisode(
+	ctx context.Context, nodeName string, nodeUID, crUID types.UID, check Eligible,
+) (bool, error) {
+	return w.updateAssumed(ctx, nodeName, nodeUID, crUID, check, true, releaseForEpisode)
+}
+
+// releaseForEpisode removes the restrictions that crUID owns, then the keyed
+// cordon of the boot unit when this episode may release it. The key counts as
+// present whatever its value is.
+func releaseForEpisode(r *Record, node *corev1.Node, crUID types.UID) error {
+	if err := r.release(node, crUID); err != nil {
+		return err
+	}
+	if _, keyed := node.Annotations[bootunit.RejoinCordonAnnotation]; !keyed {
+		return nil
+	}
+	if r.CordonOwnerUID != "" {
+		// A readable cordon owner keeps the keyed cordon: the boot unit's
+		// restriction stays with the cordon it belongs to.
+		return nil
+	}
+	// The keyed cordon is the boot unit's own, beside restrictions this CR
+	// owned or that were unowned: cordon and key change in this same write.
+	node.Spec.Unschedulable = false
+	delete(node.Annotations, bootunit.RejoinCordonAnnotation)
+	return nil
+}
+
+// update runs one strict operation: apply changes the Node and its record for the
 // CR with UID crUID.
 func (w Writer) update(ctx context.Context, nodeName string, nodeUID, crUID types.UID, check Eligible,
 	apply func(*Record, *corev1.Node, types.UID) error) error {
+	_, err := w.updateAssumed(ctx, nodeName, nodeUID, crUID, check, false, apply)
+	return err
+}
+
+// updateAssumed runs one operation with the episode policy selected by
+// assume: without it, an unreadable record ends the operation; with it, the
+// current-episode assumption replaces the record before the permitted
+// operation applies. The Boolean result reports a confirmed successful
+// replacement only: a rejected or failed attempt never confirms the
+// assumption, so no caller reports one.
+func (w Writer) updateAssumed(ctx context.Context, nodeName string, nodeUID, crUID types.UID, check Eligible,
+	assume bool, apply func(*Record, *corev1.Node, types.UID) error) (bool, error) {
 	if nodeUID == "" {
-		return errNoNodeUID
+		return false, errNoNodeUID
 	}
 	if crUID == "" {
-		return errNoRequestUID
+		return false, errNoRequestUID
 	}
-	return w.write(ctx, nodeName, func(ctx context.Context, node *corev1.Node) error {
+	var assumed bool
+	err := w.write(ctx, nodeName, func(ctx context.Context, node *corev1.Node) error {
+		assumed = false
 		if node.UID != nodeUID {
 			return fmt.Errorf("%w: Node %q has UID %q, not %q", ErrNodeReplaced, nodeName, node.UID, nodeUID)
 		}
 		record := &Record{}
 		if value, found := node.Annotations[AnnotationKey]; found {
-			var err error
-			if record, err = Decode(value); err != nil {
-				return err
+			decoded, decodeErr := Decode(value)
+			switch {
+			case decodeErr == nil:
+				record = decoded
+			case !assume:
+				return decodeErr
+			default:
+				// The current-episode assumption: build this episode's record
+				// from the live restrictions. Only a cordon the Node carries
+				// and the exact OutOfService taint become this CR's; the
+				// permitted operation then applies under the remaining gates.
+				assumed = true
+				if node.Spec.Unschedulable {
+					record.CordonOwnerUID = crUID
+				}
+				// The exact-taint comparison covers the three required
+				// fields: a live taint carries a TimeAdded timestamp that
+				// the SBR value never has, so a whole-value comparison
+				// would miss it.
+				if slices.ContainsFunc(node.Spec.Taints, isOutOfServiceTaint) {
+					record.OOSOwnerUID = crUID
+				}
 			}
 		}
 		if check != nil {
@@ -178,12 +304,18 @@ func (w Writer) update(ctx context.Context, nodeName string, nodeUID, crUID type
 		}
 		// An unchanged record keeps the annotation as it was read, unless the
 		// annotation is empty: a Node without owners carries no annotation.
+		// A replaced record always writes, even when nothing else differs:
+		// the annotation itself changes from unreadable to readable.
 		_, found := node.Annotations[AnnotationKey]
-		if *record == before && !(record.empty() && found) {
+		if *record == before && !(record.empty() && found) && !assumed {
 			return nil
 		}
 		return setRecord(node, record)
 	})
+	// The write's own result confirms the replacement: an error from the
+	// eligibility gate, the operation, or the patch leaves the assumption
+	// unconfirmed, whatever the last attempt's decode produced.
+	return assumed && err == nil, err
 }
 
 // cordon makes the Node unschedulable and makes crUID the owner, unless the
@@ -219,6 +351,28 @@ func (r *Record) release(node *corev1.Node, crUID types.UID) error {
 	if r.CordonOwnerUID == crUID {
 		node.Spec.Unschedulable = false
 		r.CordonOwnerUID = ""
+	}
+	if r.OOSOwnerUID == crUID {
+		node.Spec.Taints = slices.DeleteFunc(node.Spec.Taints, isOutOfServiceTaint)
+		r.OOSOwnerUID = ""
+	}
+	return nil
+}
+
+// releasePreservingKeyedCordon removes the restrictions that crUID owns, and
+// their owners, while a keyed cordon of the boot unit keeps the cordon it
+// explains. The keyed cordon belongs to the rejoin protocol, not to any CR,
+// so this release clears a stale cordon owner but never uncordons what the
+// boot key still claims. The rejoin release applies to a nonempty key value
+// only: a key with an empty value stays under the known rejoin deferral.
+// The key counts as present whatever its value is; without it, the cordon
+// is released exactly as Record.release does.
+func releasePreservingKeyedCordon(r *Record, node *corev1.Node, crUID types.UID) error {
+	if r.CordonOwnerUID == crUID {
+		r.CordonOwnerUID = ""
+		if _, keyed := node.Annotations[bootunit.RejoinCordonAnnotation]; !keyed {
+			node.Spec.Unschedulable = false
+		}
 	}
 	if r.OOSOwnerUID == crUID {
 		node.Spec.Taints = slices.DeleteFunc(node.Spec.Taints, isOutOfServiceTaint)

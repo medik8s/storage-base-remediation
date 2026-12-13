@@ -96,14 +96,22 @@ type cleanupOptions struct {
 func cleanupSetup(options cleanupOptions) *cleanupFixture {
 	namespace := envClaimNamespace()
 	mode := medik8sv1alpha1.SharedStorageVolumeModeBlockPerNode
+	configure := func(spec *medik8sv1alpha1.StorageBasedRemediationConfigSpec) *medik8sv1alpha1.StorageBasedRemediationConfigSpec {
+		spec.PeerCordonDelay = &metav1.Duration{Duration: time.Millisecond}
+		// A zero peerOosDelay leaves the field unset: the API rejects a
+		// non-positive delay, and the specs that exercise the OOS phase
+		// always pass their own value.
+		if options.oosDelay != 0 {
+			spec.PeerOOSDelay = &metav1.Duration{Duration: options.oosDelay}
+		}
+		return spec
+	}
 	config := &medik8sv1alpha1.StorageBasedRemediationConfig{
 		ObjectMeta: metav1.ObjectMeta{Name: envClaimName("cfg"), Namespace: namespace},
-		Spec: medik8sv1alpha1.StorageBasedRemediationConfigSpec{
+		Spec: *configure(&medik8sv1alpha1.StorageBasedRemediationConfigSpec{
 			SharedStorageVolumeMode: &mode,
 			SharedStorageClass:      "cleanup-sc",
-			PeerCordonDelay:         &metav1.Duration{Duration: time.Millisecond},
-			PeerOOSDelay:            &metav1.Duration{Duration: options.oosDelay},
-		},
+		}),
 	}
 	if options.detectOnly {
 		detect := medik8sv1alpha1.DetectOnlyModeEnabled
@@ -625,7 +633,15 @@ func (t *cleanupTransport) cleanupHasDeleteOn(pathContains string) int {
 
 // cleanupConfig returns a rest config whose transport the spec controls.
 func (t *cleanupTransport) cleanupConfig() *rest.Config {
-	wrapped := rest.CopyConfig(cfg)
+	return t.cleanupConfigFor(cfg)
+}
+
+// cleanupConfigFor returns a rest config for the given API whose transport
+// the spec controls. The dedicated production-scope fixture passes its own
+// API server here, so its controlled clients never read or write the shared
+// suite API.
+func (t *cleanupTransport) cleanupConfigFor(base *rest.Config) *rest.Config {
+	wrapped := rest.CopyConfig(base)
 	// The rewrites and the audit work on JSON bodies: protobuf negotiation
 	// would defeat both.
 	wrapped.ContentType = "application/json"

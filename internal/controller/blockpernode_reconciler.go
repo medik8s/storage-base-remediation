@@ -312,25 +312,6 @@ func (r *SBRRemediationReconciler) canAct(
 	}
 }
 
-// canRelease returns the check that runs before a release write. Unlike canAct
-// it allows a deleting request: release is the path that lets deletion finish.
-// The request must still exist and must not have been replaced.
-func (r *SBRRemediationReconciler) canRelease(key types.NamespacedName, crUID types.UID) noderestrictions.Eligible {
-	return func(ctx context.Context, _ *corev1.Node, _ noderestrictions.Record) error {
-		current := &medik8sv1alpha1.StorageBasedRemediation{}
-		if err := r.apiReader.Get(ctx, key, current); err != nil {
-			if apierrors.IsNotFound(err) {
-				return fmt.Errorf("%w: request %s no longer exists", errCannotAct, key)
-			}
-			return fmt.Errorf("get request %s: %w", key, err)
-		}
-		if current.UID != crUID {
-			return fmt.Errorf("%w: request %s was replaced", errCannotAct, key)
-		}
-		return nil
-	}
-}
-
 // peerCordonAndAccept cordons the target Node and accepts the request, once peerCordonDelay
 // has passed since the request was created and no one accepted it yet. It returns
 // how long to wait when the delay has not passed. An accepted request skips the
@@ -503,99 +484,6 @@ func (r *SBRRemediationReconciler) reconcileBlockPerNode(
 	return ctrl.Result{RequeueAfter: cordonRepairRecheck}, nil
 }
 
-// boundNodeName returns the name of the Node that carries the saved UID. The
-// target name is tried first; when no Node with that name has the UID - the
-// name never existed, or the node-name annotation moved after the cordon - the
-// Node list is scanned for the UID. An empty name means no live Node with the
-// saved UID exists.
-func (r *SBRRemediationReconciler) boundNodeName(
-	ctx context.Context, targetName string, nodeUID types.UID,
-) (string, error) {
-	node, err := r.liveNode(ctx, targetName)
-	switch {
-	case err == nil && node.UID == nodeUID:
-		return targetName, nil
-	case err == nil, errors.Is(err, errCannotAct):
-		// The name exists with another UID - the annotation moved or the
-		// Node was replaced - or no Node with the name exists. Both fall
-		// through to the UID scan.
-	default:
-		return "", err
-	}
-	nodes := &corev1.NodeList{}
-	if err := r.apiReader.List(ctx, nodes); err != nil {
-		return "", fmt.Errorf("list Nodes to resolve the bound Node: %w", err)
-	}
-	for i := range nodes.Items {
-		if nodes.Items[i].UID == nodeUID {
-			return nodes.Items[i].Name, nil
-		}
-	}
-	return "", nil
-}
-
-// releaseBlockPerNode releases the restrictions that the deleting request owns
-// and removes the finalizer, so the deletion can finish. The Writer releases
-// only restrictions whose owner is this request, so a release that arrives late
-// cannot remove what a newer request owns. The request keeps counting as the
-// older one until it is gone, which the completed deletion bounds.
-func (r *SBRRemediationReconciler) releaseBlockPerNode(
-	ctx context.Context, remediation *medik8sv1alpha1.StorageBasedRemediation,
-) (ctrl.Result, error) {
-	if !controllerutil.ContainsFinalizer(remediation, SBRRemediationFinalizer) {
-		return ctrl.Result{}, nil
-	}
-	if nodeUID := remediation.Status.NodeUID; nodeUID != "" {
-		// The request releases the Node it is BOUND to. The current target
-		// name is not enough: the node-name annotation can change after the
-		// cordon, and releasing under the new name would leave the bound
-		// Node cordoned. Resolve the name by the saved UID first.
-		nodeName, err := r.boundNodeName(ctx, targetNodeName(remediation), nodeUID)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if nodeName == "" {
-			// No Node with the saved UID exists: it is gone or was replaced,
-			// and nothing of this request's Node remains to release.
-		} else {
-			check := r.canRelease(client.ObjectKeyFromObject(remediation), remediation.UID)
-			if err := r.nodeWriter.Release(ctx, nodeName, nodeUID, remediation.UID, check); err != nil {
-				switch {
-				case apierrors.IsNotFound(err), errors.Is(err, noderestrictions.ErrNodeReplaced):
-					// The Node is gone or was replaced between the
-					// resolution and the write: nothing remains to release.
-				case apierrors.IsConflict(err):
-					// The Writer exhausted its own retries. Keep the conflict
-					// out of the request-write retry loop and let the
-					// reconcile queue back off.
-					return ctrl.Result{}, fmt.Errorf("release Node %q: %v", nodeName, err)
-				default:
-					return ctrl.Result{}, fmt.Errorf("release Node %q: %w", nodeName, err)
-				}
-			}
-		}
-	}
-	if err := r.removeRequestFinalizer(ctx, remediation); err != nil {
-		return requeueOnConflict(err)
-	}
-	return ctrl.Result{}, nil
-}
-
-// removeRequestFinalizer removes the SBR finalizer, which lets the deletion
-// finish. A conflict is retried against fresh data.
-func (r *SBRRemediationReconciler) removeRequestFinalizer(
-	ctx context.Context, remediation *medik8sv1alpha1.StorageBasedRemediation,
-) error {
-	return r.retryOnConflict(ctx, remediation, func() error {
-		if !controllerutil.ContainsFinalizer(remediation, SBRRemediationFinalizer) {
-			return nil
-		}
-		patch := client.MergeFromWithOptions(remediation.DeepCopy(), client.MergeFromWithOptimisticLock{})
-		controllerutil.RemoveFinalizer(remediation, SBRRemediationFinalizer)
-		return r.Patch(ctx, remediation, patch)
-	})
-}
-
 // selfCordonAndAccept cordons the agent's own Node and accepts its active request
 // at once. The target does not wait for peerCordonDelay.
 func (r *SBRRemediationReconciler) selfCordonAndAccept(
@@ -635,7 +523,8 @@ func (r *SBRRemediationReconciler) cordonAndAcceptOnce(
 	check := r.canAct(key, remediation.UID, peer)
 	nodeName := targetNodeName(remediation)
 
-	if err := r.nodeWriter.Cordon(ctx, nodeName, remediation.Status.NodeUID, remediation.UID, check); err != nil {
+	assumed, err := r.nodeWriter.CordonForEpisode(ctx, nodeName, remediation.Status.NodeUID, remediation.UID, check)
+	if err != nil {
 		if apierrors.IsConflict(err) {
 			// The Writer exhausted its own retries. Keep the conflict out of
 			// the request-write retry loop: return it detached, so the
@@ -644,6 +533,7 @@ func (r *SBRRemediationReconciler) cordonAndAcceptOnce(
 		}
 		return fmt.Errorf("cordon Node %q: %w", nodeName, err)
 	}
+	r.reportAssumedOwnership(remediation, nodeName, "the cordon", assumed)
 	if alreadyAccepted {
 		// A nil result from the Writer guarantees the live Node is as the
 		// operation left it - cordoned by this write or already cordoned

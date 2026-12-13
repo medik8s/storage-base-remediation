@@ -322,7 +322,7 @@ func (r *SBRRemediationReconciler) confirmOutOfService(
 	// qualify - a moved target or a changed acceptance - conflicts the
 	// conditional write instead of becoming its base.
 	var qualifying *medik8sv1alpha1.StorageBasedRemediation
-	err := r.nodeWriter.AddOutOfServiceTaint(ctx, nodeName, remediation.Status.NodeUID,
+	assumed, err := r.nodeWriter.AddOutOfServiceTaintForEpisode(ctx, nodeName, remediation.Status.NodeUID,
 		remediation.UID, r.oosEligibilityQualifying(facts, &qualifying))
 	if err != nil {
 		switch {
@@ -343,6 +343,7 @@ func (r *SBRRemediationReconciler) confirmOutOfService(
 			return ctrl.Result{}, fmt.Errorf("confirm OutOfService on Node %q: %w", nodeName, err)
 		}
 	}
+	r.reportAssumedOwnership(remediation, nodeName, "the OutOfService confirmation", assumed)
 
 	// The writer confirmed the exact taint, also when another actor already
 	// carried it. Confirm the addition did not outlive its request: a release
@@ -661,8 +662,9 @@ func (r *SBRRemediationReconciler) maintainCleanupResult(
 			return ctrl.Result{}, err
 		}
 		facts.oosDelay = config.Spec.GetPeerOOSDelay()
-		if err := r.nodeWriter.AddOutOfServiceTaint(ctx, targetNodeName(remediation),
-			remediation.Status.NodeUID, remediation.UID, r.oosEligibility(facts)); err != nil {
+		assumed, err := r.nodeWriter.AddOutOfServiceTaintForEpisode(ctx, targetNodeName(remediation),
+			remediation.Status.NodeUID, remediation.UID, r.oosEligibility(facts))
+		if err != nil {
 			switch {
 			case errors.Is(err, noderestrictions.ErrTaintConflict):
 				r.submitTaintConflictReport(ctx, remediation, targetNodeName(remediation))
@@ -681,6 +683,7 @@ func (r *SBRRemediationReconciler) maintainCleanupResult(
 			logger.Info("A restored OOS taint was released again: its request no longer exists",
 				"node", targetNodeName(remediation))
 		}
+		r.reportAssumedOwnership(remediation, targetNodeName(remediation), "the OutOfService restoration", assumed)
 	}
 	if err := r.repairCordonForCleanup(ctx, remediation, node); err != nil {
 		logger.V(1).Info("Cordon maintenance did not run", "reason", err.Error())
@@ -751,8 +754,9 @@ func (r *SBRRemediationReconciler) publishCleanupResult(
 		}
 		restorationFacts := facts
 		restorationFacts.oosDelay = config.Spec.GetPeerOOSDelay()
-		if err := r.nodeWriter.AddOutOfServiceTaint(ctx, node.Name, node.UID, live.UID,
-			r.oosEligibility(restorationFacts)); err != nil {
+		assumed, err := r.nodeWriter.AddOutOfServiceTaintForEpisode(ctx, node.Name, node.UID, live.UID,
+			r.oosEligibility(restorationFacts))
+		if err != nil {
 			switch {
 			case errors.Is(err, noderestrictions.ErrTaintConflict):
 				r.submitTaintConflictReport(ctx, live, node.Name)
@@ -775,6 +779,7 @@ func (r *SBRRemediationReconciler) publishCleanupResult(
 				"the request ended while its taint was restored")
 			return ctrl.Result{RequeueAfter: pendingRequestRecheck}, nil
 		}
+		r.reportAssumedOwnership(live, node.Name, "the OutOfService restoration", assumed)
 	}
 
 	// Choose the reason from the current saved deadline after the final

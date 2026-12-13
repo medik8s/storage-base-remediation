@@ -226,6 +226,50 @@ var _ = Describe("BlockPerNode bounded cleanup: shared modes and manifests", fun
 			acceptsSharedSuccess(true)
 		})
 	})
+
+	Describe("the terminal reports of the bounded cleanup", func() {
+		// A59 checks the existing policy end to end through the API: both
+		// terminal reasons appear with their published messages, and neither
+		// message claims shutdown, detach, or replacement readiness.
+		It("A59: publishes both terminal reasons with their unchanged messages", func() {
+			By("the deadline result of a window that ended")
+			pending := cleanupSetup(cleanupOptions{
+				acceptedAgo: time.Hour, oosDelay: time.Millisecond, confirmedAgo: 4 * time.Minute,
+			})
+			cleanupPod(pending, "remaining-workload")
+			_, err := cleanupPass(cleanupPeer(pending), pending)
+			Expect(err).NotTo(HaveOccurred())
+			cleanupRequireResult(pending, ReasonOutOfServiceWaitCompleted)
+
+			waitCompleted := envClaimLiveRequest(pending.request).
+				GetCondition(medik8sv1alpha1.SBRRemediationConditionSucceeded)
+			Expect(waitCompleted.Message).To(Equal(cleanupMessageWaitCompleted),
+				"the wait-completed message stays the published one")
+			Expect(waitCompleted.Message).To(ContainSubstring("does not prove shutdown"),
+				"no report claims a stronger guarantee")
+
+			By("the early result of a complete empty scan")
+			observed := cleanupSetup(cleanupOptions{
+				acceptedAgo: time.Hour, oosDelay: time.Millisecond, confirmedAgo: time.Second,
+			})
+			Eventually(func() bool {
+				_, err := cleanupPass(cleanupPeer(observed), observed)
+				if err != nil {
+					return false
+				}
+				condition := envClaimLiveRequest(observed.request).
+					GetCondition(medik8sv1alpha1.SBRRemediationConditionSucceeded)
+				return condition != nil
+			}, 20*time.Second, 200*time.Millisecond).Should(BeTrue())
+			cleanupRequireResult(observed, ReasonWorkloadCleanupObserved)
+			observedCondition := envClaimLiveRequest(observed.request).
+				GetCondition(medik8sv1alpha1.SBRRemediationConditionSucceeded)
+			Expect(observedCondition.Message).To(Equal(cleanupMessageObserved),
+				"the observed-empty message stays the published one")
+			Expect(observedCondition.Message).To(ContainSubstring("does not prove shutdown"),
+				"no report claims a stronger guarantee")
+		})
+	})
 })
 
 func typesNamespacedName(namespace, name string) client.ObjectKey {

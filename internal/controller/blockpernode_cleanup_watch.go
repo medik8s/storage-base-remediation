@@ -440,6 +440,13 @@ func (r *SBRRemediationReconciler) cleanupNodeHandler() handler.EventHandler {
 // reconciliation keys; the reconcile reads the live Node before it decides
 // anything. A request that names the Node but is bound to another UID holds
 // on its own gates, so its events are not scheduled here.
+//
+// The handler also appends the independent Node work: a Node whose observed
+// record names saved owner UIDs schedules the orphan route with a key of its
+// own - an empty namespace and the Node name. The orphan key does not depend
+// on the request lookups succeeding, so a failed cache read still schedules
+// Node work, and the initial informer list creates the same events a later
+// change would, which covers owners that already exist when the peer starts.
 func (r *SBRRemediationReconciler) mapNodeEvent(
 	ctx context.Context, object client.Object,
 ) []reconcile.Request {
@@ -450,11 +457,11 @@ func (r *SBRRemediationReconciler) mapNodeEvent(
 	keyed := map[types.NamespacedName]reconcile.Request{}
 	if node.UID != "" {
 		// Every request bound to the Node identity, including requests that
-		// target the Node under another name.
+		// target the Node under another name. A failed cache lookup logs and
+		// continues so the independent Node work below still schedules.
 		var bound medik8sv1alpha1.StorageBasedRemediationList
 		if err := r.List(ctx, &bound, client.MatchingFields{"status.nodeUID": string(node.UID)}); err != nil {
 			log.FromContext(ctx).Error(err, "BlockPerNode Node event: cannot list UID-bound requests")
-			return nil
 		}
 		for i := range bound.Items {
 			key := types.NamespacedName{Namespace: bound.Items[i].Namespace, Name: bound.Items[i].Name}
@@ -466,7 +473,6 @@ func (r *SBRRemediationReconciler) mapNodeEvent(
 	var named medik8sv1alpha1.StorageBasedRemediationList
 	if err := r.List(ctx, &named, client.MatchingFields{"targetNodeName": node.Name}); err != nil {
 		log.FromContext(ctx).Error(err, "BlockPerNode Node event: cannot list name-bound requests")
-		return nil
 	}
 	for i := range named.Items {
 		sbr := &named.Items[i]
@@ -479,6 +485,11 @@ func (r *SBRRemediationReconciler) mapNodeEvent(
 	mapped := make([]reconcile.Request, 0, len(keyed))
 	for _, request := range keyed {
 		mapped = append(mapped, request)
+	}
+	if nodeHasSavedOwners(node) {
+		mapped = append(mapped, reconcile.Request{NamespacedName: types.NamespacedName{
+			Name: node.Name,
+		}})
 	}
 	return mapped
 }

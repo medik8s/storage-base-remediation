@@ -41,7 +41,9 @@ import (
 	"go.uber.org/zap/zapcore"
 
 	// Kubernetes imports for StorageBasedRemediation CR watching
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -74,6 +76,8 @@ import (
 // +kubebuilder:rbac:groups=storage-based-remediation.medik8s.io,resources=storagebasedremediationconfigs/status,verbs=get
 // +kubebuilder:rbac:groups=storage-based-remediation.medik8s.io,resources=storagebasedremediations,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=storage-based-remediation.medik8s.io,resources=storagebasedremediations/status,verbs=get;update;patch
+// The BlockPerNode removal of the SBR finalizer is a conditional patch on the live request: it needs the finalizers permission on the plural remediation resource.
+// +kubebuilder:rbac:groups=storage-based-remediation.medik8s.io,resources=storagebasedremediations/finalizers,verbs=patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;update;patch
@@ -2890,6 +2894,12 @@ func initializeKubernetesClients(kubeconfigPath string) (client.Client, kubernet
 	if err := corev1.AddToScheme(scheme); err != nil {
 		return nil, nil, fmt.Errorf("failed to add v1 types to scheme: %w", err)
 	}
+	if err := storagev1.AddToScheme(scheme); err != nil {
+		return nil, nil, fmt.Errorf("failed to add storage types to scheme: %w", err)
+	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		return nil, nil, fmt.Errorf("failed to add apps types to scheme: %w", err)
+	}
 
 	// Create controller-runtime client for CR operations
 	k8sClient, err := client.New(config, client.Options{Scheme: scheme})
@@ -2945,7 +2955,8 @@ func (s *SBRAgent) initializeControllerManager() error {
 	return nil
 }
 
-// getScheme returns the runtime scheme with StorageBasedRemediation types registered
+// getScheme returns the runtime scheme with the types every lifecycle client
+// of the agent must be able to address: core, SBR, storage and apps types.
 func (s *SBRAgent) getScheme() *runtime.Scheme {
 	scheme := runtime.NewScheme()
 	if err := v1alpha1.AddToScheme(scheme); err != nil {
@@ -2953,6 +2964,12 @@ func (s *SBRAgent) getScheme() *runtime.Scheme {
 	}
 	if err := corev1.AddToScheme(scheme); err != nil {
 		logger.Error(err, "Failed to add core v1 types to scheme")
+	}
+	if err := storagev1.AddToScheme(scheme); err != nil {
+		logger.Error(err, "Failed to add storage types to scheme")
+	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		logger.Error(err, "Failed to add apps types to scheme")
 	}
 	return scheme
 }

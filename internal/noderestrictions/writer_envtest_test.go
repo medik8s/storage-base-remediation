@@ -35,6 +35,8 @@ import (
 	"k8s.io/client-go/kubernetes"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+
+	"github.com/medik8s/storage-based-remediation/v5/internal/bootunit"
 )
 
 // The tests below write records through a real API server, so they cover what
@@ -490,6 +492,118 @@ func TestEnvReleaseRemovesOnlyOwnedRestrictions(t *testing.T) {
 			saved := checkNode(t, nodes, node.Name, tt.want)
 			if tt.others {
 				checkOthers(t, saved)
+			}
+			if wrote := saved.ResourceVersion != node.ResourceVersion; wrote != tt.wantWrite {
+				t.Errorf("the Node was written: %v, want %v", wrote, tt.wantWrite)
+			}
+		})
+	}
+}
+
+// Every case releases crA through ReleaseOrphaned, the release of a Node
+// whose owner CR disappeared. A keyed cordon of the boot unit is not that
+// CR's to remove: the release clears the CR-owned bookkeeping while the boot
+// key keeps its cordon exactly as it is, value included. Without the key,
+// the release uncordons exactly as Release does.
+func TestEnvReleaseOrphanedPreservesTheKeyedCordon(t *testing.T) {
+	nodes := envNodes(t)
+	tests := []struct {
+		name      string
+		before    nodeState
+		keyed     bool
+		keyValue  string
+		want      nodeState
+		wantKeyed bool
+		wantWrite bool
+	}{
+		{
+			name: "the CR owns the cordon beside the boot key",
+			before: nodeState{
+				record:        Record{CordonOwnerUID: crA},
+				unschedulable: true,
+			},
+			keyed:     true,
+			keyValue:  "incident-1",
+			want:      nodeState{unschedulable: true},
+			wantKeyed: true,
+			wantWrite: true,
+		},
+		{
+			name: "without the boot key the cordon is released as usual",
+			before: nodeState{
+				record:        Record{CordonOwnerUID: crA},
+				unschedulable: true,
+			},
+			wantWrite: true,
+		},
+		{
+			name: "a boot key with the empty value still keeps the cordon",
+			before: nodeState{
+				record:        Record{CordonOwnerUID: crA},
+				unschedulable: true,
+			},
+			keyed:     true,
+			want:      nodeState{unschedulable: true},
+			wantKeyed: true,
+			wantWrite: true,
+		},
+		{
+			name: "the exact taint is released beside the boot key",
+			before: nodeState{
+				record:        Record{OOSOwnerUID: crA},
+				unschedulable: true,
+				taints:        []corev1.Taint{otherTaint, outOfServiceTaint},
+			},
+			keyed:    true,
+			keyValue: "incident-1",
+			want: nodeState{
+				unschedulable: true,
+				taints:        []corev1.Taint{otherTaint},
+			},
+			wantKeyed: true,
+			wantWrite: true,
+		},
+		{
+			name: "the cordon of another CR keeps its owner and the boot key",
+			before: nodeState{
+				record:        Record{CordonOwnerUID: crB},
+				unschedulable: true,
+			},
+			keyed:    true,
+			keyValue: "incident-1",
+			want: nodeState{
+				record:        Record{CordonOwnerUID: crB},
+				unschedulable: true,
+			},
+			wantKeyed: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := newEnvNode(t, nodes, func(n *corev1.Node) {
+				n.Spec.Unschedulable = tt.before.unschedulable
+				n.Spec.Taints = append(n.Spec.Taints, tt.before.taints...)
+				if !tt.before.record.empty() {
+					owned(t, n, tt.before.record)
+				}
+				if tt.keyed {
+					if n.Annotations == nil {
+						n.Annotations = map[string]string{}
+					}
+					n.Annotations[bootunit.RejoinCordonAnnotation] = tt.keyValue
+				}
+			})
+			writer := Writer{Nodes: nodes, Retry: envRetry}
+
+			if err := writer.ReleaseOrphaned(context.Background(), node.Name, node.UID, crA, nil); err != nil {
+				t.Fatalf("ReleaseOrphaned: %v", err)
+			}
+
+			saved := checkNode(t, nodes, node.Name, tt.want)
+			gotKey, keyed := saved.Annotations[bootunit.RejoinCordonAnnotation]
+			if keyed != tt.wantKeyed || keyed && gotKey != tt.keyValue {
+				t.Errorf("the boot key = %q, present %v; want it as it was: %q, present %v",
+					gotKey, keyed, tt.keyValue, tt.wantKeyed)
 			}
 			if wrote := saved.ResourceVersion != node.ResourceVersion; wrote != tt.wantWrite {
 				t.Errorf("the Node was written: %v, want %v", wrote, tt.wantWrite)

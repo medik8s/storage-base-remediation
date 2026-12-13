@@ -302,6 +302,14 @@ func (r *SBRRemediationReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		r.initializeRetryConfigs(logger)
 	}
 
+	// BlockPerNode only: the Node watch also schedules CR-independent work
+	// with an empty-namespace key whose name is the Node name. Route it
+	// before the request fetch: that key names no request, and orphan
+	// processing must not depend on one surviving.
+	if r.blockPerNode && req.Namespace == "" && req.Name != "" {
+		return r.reconcileOrphanNode(ctx, req.Name)
+	}
+
 	// Fetch the StorageBasedRemediation instance
 	var sbrRemediation medik8sv1alpha1.StorageBasedRemediation
 	if err := r.Get(ctx, req.NamespacedName, &sbrRemediation); err != nil {

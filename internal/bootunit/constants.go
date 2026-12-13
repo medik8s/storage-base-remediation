@@ -171,10 +171,10 @@ const StorageUnhealthyConditionType = "SBRStorageUnhealthy"
 // short enough that the node eventually boots even on a broken control plane.
 const (
 	// APITimeout bounds each individual API call the boot unit makes. The
-	// cordon and the condition patch each run under their own deadline of this
-	// length, so one hung request cannot spend the whole CordonTotalBudget and
-	// leave no attempt for the announcement that makes the cordon
-	// explainable.
+	// gate read, the cordon patch and the condition patch each run under
+	// their own deadline of this length, so one hung request cannot spend
+	// the whole CordonTotalBudget and leave no attempt for the announcement
+	// that makes the cordon explainable.
 	APITimeout = 30 * time.Second
 
 	// CordonRetryDelay is the delay between retry attempts when the API is
@@ -187,16 +187,18 @@ const (
 
 	// CordonTotalBudget bounds the whole cordon-and-announce operation. It is
 	// the deadline on the unit's context and therefore the hard bound on its
-	// runtime: an attempt may make two API calls (cordon, then the condition
-	// patch), each under its own APITimeout, so the retry count and delays
-	// alone do not bound the runtime — the formula below is the nominal retry
-	// schedule, not a worst-case sum. A slow API therefore yields a few long
-	// attempts, and an API refusing connections yields all
-	// CordonRetryAttempts. It must stay below the unit's TimeoutStartSec
-	// (120s in deploy/sbr-self-cordon.service): a budget above it means
-	// systemd kills the unit mid-retry, and a cordon that was still being
-	// attempted reads as a cordon failure. Keep the two values in step when
-	// either changes.
+	// runtime: an attempt may make three API calls (the gate read, the
+	// cordon, then the condition patch, plus a confirm read when a cordon
+	// write fails), each under its own APITimeout, so the retry count and
+	// delays alone do not bound the runtime — the formula below is the
+	// nominal retry schedule, not a worst-case sum. A slow API therefore
+	// yields a few long attempts, and an API refusing connections yields all
+	// CordonRetryAttempts. It must stay below the TimeoutStartSec that
+	// RenderUnit writes: 120 seconds when no timeout is configured, and the
+	// configured timeout rounded up to whole seconds plus five otherwise -
+	// a budget above it means systemd kills the unit mid-retry, and a
+	// cordon that was still being attempted reads as a cordon failure.
+	// Keep the two values in step when either changes.
 	CordonTotalBudget = CordonRetryDelay*CordonRetryAttempts + APITimeout
 )
 
@@ -225,4 +227,15 @@ const (
 	// protection this unit exists to provide. It is not this unit's to
 	// release, and the release protocol never touches it.
 	BootStateForeignCordon BootState = "foreign-cordon"
+
+	// BootStateCordonReleased means the release protocol removed a keyed
+	// cordon this process wrote or observed during this boot, while its
+	// retries were still in flight - including a cordon an earlier
+	// process of this unit wrote and this process only observed. The unit
+	// re-imposed nothing: a restored keyed cordon would have no writer
+	// left to release it. The report covers the end of that keyed hold,
+	// nothing more - a later request can cordon the node again before the
+	// stop, and the node can be cordoned when the unit exits. Either way
+	// the boot completes rather than fails.
+	BootStateCordonReleased BootState = "cordon-released"
 )

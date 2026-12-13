@@ -313,7 +313,7 @@ github.com/jmespath/go-jmespath
 # github.com/json-iterator/go v1.1.12
 ## explicit; go 1.12
 github.com/json-iterator/go
-# github.com/medik8s/common v1.18.1-0.20261207194740-93647fbdaff7 => github.com/medik8s/common v1.18.1-0.20261207194740-93647fbdaff7
+# github.com/medik8s/common v1.18.1-0.20261212071216-3cfdba9b8087 => github.com/medik8s/common v1.18.1-0.20261212071216-3cfdba9b8087
 ## explicit; go 1.20
 github.com/medik8s/common/pkg/annotations
 github.com/medik8s/common/pkg/conditions
@@ -1322,4 +1322,4 @@ sigs.k8s.io/structured-merge-diff/v6/value
 # sigs.k8s.io/yaml v1.6.0
 ## explicit; go 1.22
 sigs.k8s.io/yaml
-# github.com/medik8s/common => github.com/medik8s/common v1.18.1-0.20261207194740-93647fbdaff7
+# github.com/medik8s/common => github.com/medik8s/common v1.18.1-0.20261212071216-3cfdba9b8087

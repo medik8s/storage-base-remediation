@@ -17,6 +17,7 @@ limitations under the License.
 package noderestrictions
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,6 +30,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/medik8s/storage-based-remediation/v5/internal/bootunit"
 )
 
 // operation is one of the three methods of the Writer: Writer.Cordon,
@@ -520,6 +523,44 @@ func TestNoPatchWhenNothingToWrite(t *testing.T) {
 				t.Errorf("got %d patches, want none: %s", got, fake.patchCalls()[0].body)
 			}
 		})
+	}
+}
+
+// ReleaseOrphaned beside a keyed cordon writes only the bookkeeping: the
+// record's owner leaves in one write that never changes spec.unschedulable
+// and never names the boot key. The strategic-merge patch above proves it by
+// naming only the fields that differ.
+func TestReleaseOrphanedWritesOnlyTheBookkeeping(t *testing.T) {
+	fake := newFakeNodeClient("7", mustEncode(t, &Record{CordonOwnerUID: crA}))
+	fake.node.Spec.Unschedulable = true
+	fake.node.Annotations[bootunit.RejoinCordonAnnotation] = "incident-1"
+	writer := Writer{Nodes: fake, Retry: Retry{Attempts: 3}}
+
+	if err := writer.ReleaseOrphaned(context.Background(), fakeNodeName, testNodeUID, crA, nil); err != nil {
+		t.Fatalf("ReleaseOrphaned: %v", err)
+	}
+
+	patches := fake.patchCalls()
+	if len(patches) != 1 {
+		t.Fatalf("got %d patches, want 1", len(patches))
+	}
+	if bytes.Contains(patches[0].body, []byte(`"unschedulable":false`)) {
+		t.Errorf("the patch uncordons a keyed cordon: %s", patches[0].body)
+	}
+	if bytes.Contains(patches[0].body, []byte(bootunit.RejoinCordonAnnotation)) {
+		t.Errorf("the patch names the boot key, which stays as it is: %s", patches[0].body)
+	}
+	var body struct {
+		Metadata struct {
+			Annotations map[string]*string `json:"annotations"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(patches[0].body, &body); err != nil {
+		t.Fatalf("patch body is not JSON: %v\n%s", err, patches[0].body)
+	}
+	// The record is empty now, so the one write removes its annotation.
+	if value, found := body.Metadata.Annotations[AnnotationKey]; !found || value != nil {
+		t.Errorf("the patch leaves the annotation = %v for an empty record: %s", value, patches[0].body)
 	}
 }
 

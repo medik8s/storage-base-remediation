@@ -153,6 +153,16 @@ func run() int {
 				*nodeName, bootunit.BootStateForeignCordon)
 			return 0
 		}
+		if errors.Is(err, bootunit.ErrCordonReleased) {
+			// The release protocol removed this unit's keyed cordon while
+			// it was still retrying: the incident the boot armed for is
+			// over, and re-imposing the cordon would strand the node with
+			// no writer left to release it. Protection ended by decision,
+			// so this is a completed boot, not a failed one.
+			fmt.Printf("sbr-self-cordon: node=%s state=%s\n",
+				*nodeName, bootunit.BootStateCordonReleased)
+			return 0
+		}
 		fmt.Fprintf(os.Stderr, "sbr-self-cordon: %v\n", err)
 		fmt.Printf("sbr-self-cordon: node=%s state=%s\n",
 			*nodeName, bootunit.BootStateCordonFailed)

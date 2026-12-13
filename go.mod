@@ -13,7 +13,7 @@ require (
 	github.com/go-logr/logr v1.4.4
 	github.com/go-logr/zapr v1.3.0
 	github.com/google/uuid v1.6.0
-	github.com/medik8s/common v1.18.1-0.20261207194740-93647fbdaff7
+	github.com/medik8s/common v1.18.1-0.20261212071216-3cfdba9b8087
 	github.com/onsi/ginkgo/v2 v2.28.3
 	github.com/onsi/gomega v1.40.0
 	github.com/openshift/api v0.0.0-20260805215214-cfb63858e9d7
@@ -130,4 +130,4 @@ require (
 	sigs.k8s.io/structured-merge-diff/v6 v6.3.2 // indirect
 )
 
-replace github.com/medik8s/common => github.com/medik8s/common v1.18.1-0.20261207194740-93647fbdaff7
+replace github.com/medik8s/common => github.com/medik8s/common v1.18.1-0.20261212071216-3cfdba9b8087

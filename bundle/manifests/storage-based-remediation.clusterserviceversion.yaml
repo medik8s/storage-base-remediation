@@ -296,7 +296,6 @@ spec:
           - storage-based-remediation.medik8s.io
           resources:
           - storagebasedremediationconfigs/finalizers
-          - storagebasedremediations/finalizers
           verbs:
           - update
         - apiGroups:
@@ -306,6 +305,13 @@ spec:
           - storagebasedremediations/status
           verbs:
           - get
+          - patch
+          - update
+        - apiGroups:
+          - storage-based-remediation.medik8s.io
+          resources:
+          - storagebasedremediations/finalizers
+          verbs:
           - patch
           - update
         - apiGroups:
