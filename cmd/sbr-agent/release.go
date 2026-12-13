@@ -49,12 +49,32 @@ const (
 // the sustained-health clock the rejoin-release rule reads — the same
 // first-person evidence, inverted, that authorizes an autonomous reboot
 // attempt.
+//
+// The verdict is also a freshness claim: a heartbeat verdict is fresh only
+// when the previous verdict is no older than one heartbeat interval plus the
+// I/O timeout (the same bound the design puts on the BlockPerNode probe: a
+// result can take the whole IO timeout and still belong to its tick). A
+// longer gap means nobody observed this node's storage in between — a frozen
+// or stalled host — and design §5.6 line 659 says unobserved time never
+// counts as healthy storage: the recovery clock restarts at the fresh
+// verdict whether that verdict is healthy or not.
 func (s *SBRAgent) recordStorageOutcome(ok bool) {
 	s.journalIOMutex.Lock()
 	defer s.journalIOMutex.Unlock()
+	now := time.Now()
+	if !s.lastStorageOutcomeAt.IsZero() &&
+		now.Sub(s.lastStorageOutcomeAt) > s.storageObservationFreshness() {
+		// Nobody observed the storage for the whole gap: the frozen
+		// interval cannot count toward the recovery period, so the streak
+		// restarts here. A healthy fresh verdict starts a new one below; an
+		// unhealthy fresh verdict keeps the clock at zero as any other
+		// failure does.
+		s.storageHealthySince = time.Time{}
+	}
+	s.lastStorageOutcomeAt = now
 	if ok {
 		if s.storageHealthySince.IsZero() {
-			s.storageHealthySince = time.Now()
+			s.storageHealthySince = now
 		}
 		// The same clock clears the reset budget's outage epoch (design
 		// §5.6 line 654): after storage stays healthy for the recovery
@@ -66,12 +86,31 @@ func (s *SBRAgent) recordStorageOutcome(ok bool) {
 			// charge under its own lock: reading the charge time here and
 			// observing afterwards would let a fence charge in between and
 			// have its new epoch cleared by this older clock.
-			s.budgetLedger.ObserveHealthySince(s.storageHealthySince, time.Now(), s.autonomousRebootRecoveryPeriod)
+			s.budgetLedger.ObserveHealthySince(s.storageHealthySince, now, s.autonomousRebootRecoveryPeriod)
 		}
 		return
 	}
 	s.storageHealthySince = time.Time{}
 }
+
+// storageObservationFreshness is how long a recorded verdict stays fresh: one
+// heartbeat interval plus the I/O timeout. A verdict older than that leaves
+// the storage unobserved, and unobserved time never counts as healthy
+// storage. The stored timeout covers blocks by the IO budget, so the
+// interval-plus-timeout bound is exactly the design's own probe standard.
+// Guarded by journalIOMutex like the outcome fields.
+func (s *SBRAgent) storageObservationFreshness() time.Duration {
+	if s.heartbeatInterval <= 0 {
+		// Unknown cadence: only a huge gap (an unambiguous freeze) restarts.
+		return defaultStorageObservationFreshness
+	}
+	return s.heartbeatInterval + s.ioTimeout
+}
+
+// defaultStorageObservationFreshness is the freshness bound when the
+// heartbeat interval is unknown: far above any legitimate write cadence so
+// only an unambiguous freeze restarts the clock.
+const defaultStorageObservationFreshness = 10 * time.Minute
 
 // storageHealthyFor reports how long this node's storage has been healthy in
 // this process, and whether it has been observed healthy at all.

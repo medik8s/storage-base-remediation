@@ -532,3 +532,103 @@ func TestReleaseClearsTheArmingDecision(t *testing.T) {
 		t.Fatalf("arming decision survived the release: %+v", arming)
 	}
 }
+
+// Unobserved time never counts as healthy storage (design §5.6: recovery
+// restarts after a gap in fresh observations). A healthy verdict arriving
+// after a freeze longer than one heartbeat interval plus the IO timeout must
+// restart the streak, not continue the old one.
+func TestRecordStorageOutcomeRestartsAfterAnUnobservedGap(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		heartbeat   time.Duration
+		ioTimeout   time.Duration
+		gap         time.Duration
+		wantRestart bool
+	}{
+		{"a healthy verdict inside the freshness window continues the streak",
+			time.Second, time.Second, 1500 * time.Millisecond, false},
+		{"a freeze longer than interval plus IO timeout restarts",
+			time.Second, time.Second, 30 * time.Minute, true},
+		{"a short freeze with a long IO timeout still restarts when due",
+			5 * time.Second, 5 * time.Second, 20 * time.Second, true},
+		{"an unknown cadence uses the default bound",
+			0, time.Second, 12 * time.Minute, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := &SBRAgent{
+				heartbeatInterval: tc.heartbeat,
+				ioTimeout:         tc.ioTimeout,
+			}
+
+			agent.recordStorageOutcome(true)
+			stored := agent.storageHealthySince
+			if stored.IsZero() {
+				t.Fatal("the first healthy outcome must latch the clock")
+			}
+
+			// Simulate the freeze: the next verdict arrives only after the
+			// gap, exactly as a stalled or frozen host would deliver it.
+			agent.journalIOMutex.Lock()
+			agent.lastStorageOutcomeAt = agent.lastStorageOutcomeAt.Add(-tc.gap)
+			agent.journalIOMutex.Unlock()
+
+			agent.recordStorageOutcome(true)
+			if got := agent.storageHealthySince; got.IsZero() {
+				t.Fatal("a healthy fresh verdict must start a new streak")
+			}
+			if tc.wantRestart && !agent.storageHealthySince.After(stored) {
+				t.Fatalf("streak = %v; want a restart past %v after gap %v",
+					agent.storageHealthySince, stored, tc.gap)
+			}
+			if !tc.wantRestart && !agent.storageHealthySince.Equal(stored) {
+				t.Fatalf("streak = %v; want to continue %v through gap %v",
+					agent.storageHealthySince, stored, tc.gap)
+			}
+		})
+	}
+}
+
+// An unhealthy verdict after a freeze must leave the clock cleared: the gap
+// alone clears the prior streak, never resurrects it.
+func TestRecordStorageOutcomeGapThenFailureKeepsTheClockCleared(t *testing.T) {
+	agent := &SBRAgent{heartbeatInterval: time.Second, ioTimeout: time.Second}
+	agent.recordStorageOutcome(true)
+	if agent.storageHealthySince.IsZero() {
+		t.Fatal("setup: a healthy outcome must latch")
+	}
+	agent.journalIOMutex.Lock()
+	agent.lastStorageOutcomeAt = agent.lastStorageOutcomeAt.Add(-time.Hour)
+	agent.journalIOMutex.Unlock()
+
+	agent.recordStorageOutcome(false)
+	if _, ok := agent.storageHealthyFor(); ok {
+		t.Fatal("a failure after a freeze must leave the clock cleared")
+	}
+}
+
+// The fresh verdict keeps producing healthyFor relative to the new latching
+// time, so the recovery period is re-earned after the restart.
+func TestStorageHealthyForRestartsTheRecoveryPeriodLive(t *testing.T) {
+	agent := &SBRAgent{heartbeatInterval: time.Second, ioTimeout: time.Second}
+	agent.recordStorageOutcome(true)
+	// Age the streak far past the recovery period by starting it two
+	// hours in the past.
+	agent.journalIOMutex.Lock()
+	agent.storageHealthySince = agent.storageHealthySince.Add(-2 * time.Hour)
+	agent.journalIOMutex.Unlock()
+
+	if healthyFor, ok := agent.storageHealthyFor(); !ok || healthyFor < time.Hour {
+		t.Fatalf("setup: want an aged streak of 2h, got %v, %v", healthyFor, ok)
+	}
+
+	// A freeze gap restarts the clock at the fresh verdict: the aged
+	// streak must not satisfy the recovery period anymore.
+	agent.journalIOMutex.Lock()
+	agent.lastStorageOutcomeAt = agent.lastStorageOutcomeAt.Add(-time.Hour)
+	agent.journalIOMutex.Unlock()
+	agent.recordStorageOutcome(true)
+
+	if healthyFor, ok := agent.storageHealthyFor(); !ok || healthyFor > time.Minute {
+		t.Fatalf("healthy for = %v, %v; want a fresh restart under a minute", healthyFor, ok)
+	}
+}
