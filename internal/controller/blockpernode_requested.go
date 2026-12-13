@@ -25,6 +25,10 @@ const (
 	beforeBootIDCallTimeout   = 2 * time.Second
 	beforeBootIDRetryDelay    = time.Second
 	beforeBootIDWriteAttempts = 3
+	// beforeBootIDReadRetries bounds the transient-read retries BETWEEN
+	// spent patches: a read blip must neither abandon the remaining
+	// budgeted patches nor spin forever on a failing API.
+	beforeBootIDReadRetries = 3
 )
 
 // reasonBootIDRecordingExhausted reports that the bounded writer spent its
@@ -322,10 +326,20 @@ func bootIDWriteKey(crUID, bootID string) string {
 }
 
 // write records value into the live CR status of one remediation. The value
+// write records value into the live CR status of one remediation. The value
 // is validated before any update; an existing nonempty different value is
 // never changed or removed; every API call - the revalidation, the update,
 // and the follow-up read - carries its own two-second deadline; and at most
 // three conditional status patches run for this process, request, and boot.
+//
+// The loop is bounded by the PATCH budget, not by loop rounds: a failed
+// patch spends its budget slot and the writer keeps spending while budget
+// remains (the design's exception covers three SPENT writes, never a
+// partially spent one), while transient read failures carry their own
+// bounded retry allowance so a read blip between two patches cannot
+// silently abandon the remaining attempts. A recording that never spent a
+// patch - read-only failures throughout - stays retryable: zero recorded
+// writes must never reach the three-write exception.
 func (w *beforeBootIDWriter) write(
 	ctx context.Context,
 	remediation *medik8sv1alpha1.StorageBasedRemediation,
@@ -339,11 +353,20 @@ func (w *beforeBootIDWriter) write(
 		return blockpernode.BootIDWriteInvalidValue
 	}
 	last := blockpernode.BootIDWriteFailed
-	attempted := false
-	// Rounds bound the loop even when reads fail without consuming the
-	// update budget: three rounds run at most, and only successful
-	// preparation plus a conditional patch spends budget.
-	for round := 0; round < beforeBootIDWriteAttempts && w.attemptCount(string(remediation.UID), bootID) < beforeBootIDWriteAttempts; round++ {
+	// attempted means a real PATCH was sent this recording chain:
+	// updateOnce's own bounded reads can fail without spending the
+	// budget, and only the budgeted patch count decides whether the
+	// design's three-write exception can ever apply.
+	prevAttempts := w.attemptCount(string(remediation.UID), bootID)
+	attempted := prevAttempts > 0
+	readRetries := 0
+	// passes bounds the updateOnce route itself: its bounded reads can
+	// fail without spending budget, and without a route bound a failing
+	// API would spin the loop forever. The bound shares the write
+	// budget's three attempts - a route that cannot even reach its own
+	// patch has no better claim to retries than the patches do.
+	passes := 0
+	for w.attemptCount(string(remediation.UID), bootID) < beforeBootIDWriteAttempts {
 		// Revalidation is one bounded call like every other: the
 		// whole recording loop shares the two-second per-call limit.
 		revalCtx, cancel := context.WithTimeout(ctx, beforeBootIDCallTimeout)
@@ -351,24 +374,30 @@ func (w *beforeBootIDWriter) write(
 		cancel()
 		if err != nil {
 			if isHoldError(err) {
-				// A known failed gate - absence, replacement,
-				// deletion, missing Node - stops the recording
-				// and any new choice; it is never a recording
-				// failure.
+				// A known failed gate - absence, replacement, deletion,
+				// missing Node - stops the recording and any new choice;
+				// it is never a recording failure.
 				return blockpernode.BootIDWriteGateFailed
 			}
 			if !attempted {
-				// The fresh checks could not run and NO update was
-				// ever sent: the whole update budget remains. Zero
-				// recorded writes is not the design's three-write
-				// exception, so the caller holds the request and a
-				// later reconciliation retries the recording with
-				// the untouched budget.
+				// The fresh checks could not run and NO update was ever
+				// sent: the whole update budget remains. Zero recorded
+				// writes is not the design's three-write exception, so the
+				// caller holds the request and a later reconciliation
+				// retries the recording with the untouched budget.
 				return blockpernode.BootIDWriteRetry
 			}
-			// A real update attempt preceded this transient read
-			// failure: the earlier verified request stands, and the
-			// spent budget governs (spec RR-05).
+			if readRetries < beforeBootIDReadRetries {
+				// A transient read failure with a spent budget retries
+				// its preparation without abandoning the remaining
+				// patches: the budget is the exception's measure, and
+				// this blip did not spend any of it.
+				readRetries++
+				w.wait(beforeBootIDRetryDelay)
+				continue
+			}
+			// The read retries are exhausted: the earlier verified
+			// request stands behind the spent budget (spec RR-05).
 			w.reportExhausted(remediation, report, last)
 			return last
 		}
@@ -382,13 +411,26 @@ func (w *beforeBootIDWriter) write(
 			return blockpernode.BootIDWriteConfirmed
 		}
 		if facts.BeforeBootID != "" {
-			// Another writer recorded a different original. It
-			// stays untouched.
+			// Another writer recorded a different original. It stays
+			// untouched.
 			return blockpernode.BootIDWriteForeignValue
 		}
-
+		if passes >= beforeBootIDWriteAttempts {
+			// The patch route is exhausted without spending the whole
+			// budget (its own reads kept failing): a zero-patch recording
+			// stays retryable through the tail, a partially spent one
+			// settles on its spent budget.
+			break
+		}
+		passes++
 		result := w.updateOnce(ctx, remediation, bootID, value)
-		attempted = true
+		// Only a budgeted patch counts as an attempt: updateOnce reads
+		// can fail without sending anything, and a read blip must never
+		// open the three-write exception.
+		if count := w.attemptCount(string(remediation.UID), bootID); count > prevAttempts {
+			attempted = true
+			prevAttempts = count
+		}
 		switch result {
 		case blockpernode.BootIDWriteConfirmed,
 			blockpernode.BootIDWriteGateFailed,
@@ -401,6 +443,13 @@ func (w *beforeBootIDWriter) write(
 		if w.attemptCount(string(remediation.UID), bootID) < beforeBootIDWriteAttempts {
 			w.wait(beforeBootIDRetryDelay)
 		}
+	}
+	if !attempted {
+		// Every pass failed before any patch was sent - updateOnce's own
+		// reads included. The whole update budget remains untouched, so
+		// the recording stays retryable exactly like a preparation-read
+		// failure.
+		return blockpernode.BootIDWriteRetry
 	}
 	w.reportExhausted(remediation, report, last)
 	return last
@@ -444,7 +493,7 @@ func (w *beforeBootIDWriter) updateOnce(
 		}
 		return blockpernode.BootIDWriteFailed
 	}
-	if gate := gateFromLivePrerequisites(live, remediation.UID); gate != blockpernode.BootIDWriteConfirmed {
+	if gate := gateFromLivePrerequisites(live, remediation.UID, targetNodeName(remediation)); gate != blockpernode.BootIDWriteConfirmed {
 		return gate
 	}
 	if live.Status.BeforeBootID != "" && live.Status.BeforeBootID != value {
@@ -491,18 +540,23 @@ func (w *beforeBootIDWriter) updateOnce(
 }
 
 // gateFromLivePrerequisites checks the request's live state in the writer's
-// own reads: the incarnation, the deletion timestamp, the finalizer, and the
-// acceptance. Known absence, replacement, deletion, a removed finalizer, or
-// a removed acceptance is a gate failure that stops the recording and any
-// new choice - never a mere recording failure. The acceptance check closes
-// the write-time gap: a status writer can remove Acceptance between the
-// revalidation and the writer's own read, and a patch built on that newer
-// object must not record the original boot ID for an unaccepted request
-// (the resourceVersion precondition alone would not conflict in that
-// window). BootIDWriteConfirmed doubles as the zero "no gate failed" value
-// here.
+// own reads: the incarnation, the deletion timestamp, the finalizer, the
+// acceptance, and the target the eligibility checks approved. Known
+// absence, replacement, deletion, a removed finalizer, a removed
+// acceptance, or a changed target is a gate failure that stops the
+// recording and any new choice - never a mere recording failure. The
+// acceptance check closes the write-time gap: a status writer can remove
+// Acceptance between the revalidation and the writer's own read, and a
+// patch built on that newer object must not record the original boot ID
+// for an unaccepted request (the resourceVersion precondition alone would
+// not conflict in that window). The expected-target check closes the same
+// gap for the node-name annotation: a CR retargeted between the
+// revalidation and the writer's read must re-run the full eligibility
+// checks before its original ID can be recorded, and the requeue that the
+// failed gate produces does exactly that. BootIDWriteConfirmed doubles as
+// the zero "no gate failed" value here.
 func gateFromLivePrerequisites(
-	live *medik8sv1alpha1.StorageBasedRemediation, expectedUID types.UID,
+	live *medik8sv1alpha1.StorageBasedRemediation, expectedUID types.UID, expectedTarget string,
 ) blockpernode.BootIDWriteResult {
 	if live.UID != expectedUID {
 		return blockpernode.BootIDWriteGateFailed
@@ -514,6 +568,12 @@ func gateFromLivePrerequisites(
 		return blockpernode.BootIDWriteGateFailed
 	}
 	if !acceptedCondition(live) {
+		return blockpernode.BootIDWriteGateFailed
+	}
+	if current := targetNodeName(live); current != expectedTarget {
+		// The retargeted request carries eligibility this writer never
+		// verified: stop and let the next reconciliation judge the new
+		// target with the full live gates.
 		return blockpernode.BootIDWriteGateFailed
 	}
 	return blockpernode.BootIDWriteConfirmed
@@ -535,7 +595,7 @@ func (w *beforeBootIDWriter) confirmAfterUncertain(
 		}
 		return blockpernode.BootIDWriteUnconfirmed
 	}
-	if gate := gateFromLivePrerequisites(live, remediation.UID); gate != blockpernode.BootIDWriteConfirmed {
+	if gate := gateFromLivePrerequisites(live, remediation.UID, targetNodeName(remediation)); gate != blockpernode.BootIDWriteConfirmed {
 		return gate
 	}
 	if live.Status.BeforeBootID == value {

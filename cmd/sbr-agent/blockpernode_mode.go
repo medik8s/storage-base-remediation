@@ -690,7 +690,9 @@ const journalStartupTimeout = 2 * time.Second
 // still holds the slot, where a short wait lets the one-shot budget and
 // marker reads succeed instead of being refused busy exactly once and never
 // retried.
-const journalStartupAdmissionWait = 5 * time.Second
+// A variable so the deferred-recovery tests can shrink the wait; production
+// keeps the constant.
+var journalStartupAdmissionWait = 5 * time.Second
 
 // startBlockPerNodeRebootManager wires the host owner's shared ledger, the
 // requested executor, and - only when a journal exists - the autonomous
@@ -710,6 +712,71 @@ const journalStartupAdmissionWait = 5 * time.Second
 // completes the reboot, no software command runs, and the decision is
 // reported. A journal recorded in an earlier boot is evidence for the boot
 // unit, and a loose Node-only match never resumes a requested record.
+//
+// When the journal's single admission slot is still busy past the bounded
+// startup wait, the budget and the one-shot resume reads run on unknown
+// history and a deferred recovery goroutine retries them exactly once after
+// the slot clears - the unknown-history fallback never silently becomes
+// permanent for a journal that was merely busy at the wrong instant.
+// deferredStartupJournalRecovery retries the startup journal reads once the
+// unfinished admitted operation that refused them returns. It adopts the
+// durable budget into the unknown-history ledger (never downgrading a
+// ledger that charged in the meantime), re-runs the strict requested
+// same-boot resume (idempotent, zero software callbacks), and reports a
+// same-boot AUTONOMOUS marker it discovers: that resume belongs to the
+// already-started decision loop's manager and cannot be replayed here, so
+// the report makes the narrow late-discovery visible while the adopted
+// budget prevents the repeat autonomous attempt its charge would have
+// blocked. Every journal call it makes is bounded and refuses cleanly
+// against a sealed admissions.
+func deferredStartupJournalRecovery(
+	journal *bootunit.Journal,
+	ledger *budget.Ledger,
+	executor *blockpernode.RequestedExecutor,
+	nodeUID, configUID string,
+	ctx context.Context,
+	configEvent func(eventType, reason, message string),
+	wdCancel context.CancelFunc,
+	log logr.Logger,
+) {
+	journal.WaitForAdmittedWork()
+	if ctx.Err() != nil {
+		// The mode is shutting down: the sealed admission refuses the
+		// retry reads anyway, and a shutting-down host needs no late
+		// history.
+		return
+	}
+	readCtx, cancel := context.WithTimeout(ctx, journalStartupTimeout)
+	defer cancel()
+	if state, err := journal.ReadBudgetState(readCtx); err != nil {
+		log.Error(err, "The startup journal budget read failed again after admission cleared")
+	} else if ledger.AdoptUnknownFromRecovered(state) {
+		log.Info("Adopted the durable reset budget after the startup journal became readable")
+	}
+	resumeCtx, cancelResume := context.WithTimeout(ctx, journalStartupTimeout)
+	defer cancelResume()
+	executor.ResumeJournalChoice(resumeCtx, nodeUID, configUID)
+	if arming, err := journal.ReadArmingState(readCtx); err != nil {
+		log.Error(err, "The startup journal marker read failed again after admission cleared")
+	} else if arming != nil && arming.Source == bootunit.SourceAutonomous &&
+		arming.BeforeBootID == currentHostBootID() {
+		// The discovered autonomous same-boot decision was made by a
+		// previous process in this boot: the running manager built its
+		// one-shot reads while the journal was still unavailable, so this
+		// late discovery cannot withhold its feeds retroactively. The
+		// adopted budget keeps the attempt counted; the marker's
+		// consequences resolve at the next boot.
+		log.Error(nil, "Discovered an autonomous reboot decision recorded in this boot after the startup windows passed",
+			"incidentID", arming.IncidentID)
+		if configEvent != nil {
+			configEvent(corev1.EventTypeWarning, EventReasonRebootDecisionResumed,
+				"A reboot decision recorded in this boot (incident "+arming.IncidentID+
+					") was discovered after the startup journal reads passed; the reset budget counts it from here")
+		}
+	}
+	_ = wdCancel
+}
+
 func startBlockPerNodeRebootManager(
 	ctx context.Context,
 	journal *bootunit.Journal,
@@ -743,6 +810,13 @@ func startBlockPerNodeRebootManager(
 		}
 		recovered = state
 	}
+	// startupUnknown marks the journal-backed startup that could not read
+	// the durable budget: a still-unfinished admitted operation (typically
+	// this process's own state-root initialization) held the journal's
+	// single admission slot past the bounded wait. The ledger and the
+	// one-shot reads run on unknown history for now, and the deferred
+	// recovery below retries exactly once when the slot clears.
+	startupUnknown := journal != nil && recovered == nil
 	nodeUID, configUID := blockPerNodeIdentity(ctx, c, nodeName, configName, namespace, log)
 	// One memory-only ledger for both paths: the selected nil persistence
 	// callback keeps the ledger free of synchronous I/O, and the
@@ -767,6 +841,18 @@ func startBlockPerNodeRebootManager(
 		resumeCtx, cancel := context.WithTimeout(ctx, journalStartupTimeout)
 		requestedExecutor.ResumeJournalChoice(resumeCtx, nodeUID, configUID)
 		cancel()
+		if startupUnknown {
+			// The budget read was refused while admission was busy: retry
+			// the durable-history reads exactly once after the slot clears,
+			// so a budget and a same-boot requested choice the startup
+			// windows missed reach the decision paths after all. The wait
+			// is unbounded by design - a parked goroutine holds no host
+			// lock and threatens no watchdog - and every retry it runs is
+			// a bounded, idempotent, one-shot operation.
+			go deferredStartupJournalRecovery(
+				journal, ledger, requestedExecutor, nodeUID, configUID, ctx,
+				configEvent, wdCancel, log)
+		}
 	}
 
 	if journal == nil {
@@ -1056,11 +1142,24 @@ func runBlockPerNodeRebootLoop(
 	}
 }
 
-// runRebootCommand executes one fallback command. It is a package variable
-// so the retry-semantics tests can replace command execution only; every
-// argument and condition stays the production one.
-var runRebootCommand = func(name string, args ...string) error {
-	return exec.Command(name, args...).Run()
+// runRebootCommand executes one fallback command and reports the actual
+// process start through launched: the exit barrier releases only after the
+// reboot command's process exists, never while a descheduled goroutine
+// still holds the unstarted invocation. A failed start reports the error
+// WITHOUT launching - the caller keeps the barrier held and falls through
+// to its next fallback - and the completion wait runs after the launch, so
+// a stalled command never holds the barrier beyond its start. It is a
+// package variable so the retry-semantics tests can replace command
+// execution only; every argument and condition stays the production one.
+var runRebootCommand = func(name string, args []string, launched func()) error {
+	cmd := exec.Command(name, args...)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if launched != nil {
+		launched()
+	}
+	return cmd.Wait()
 }
 
 // recoveryCallerResolutionLimit bounds the close-side wait for in-flight
@@ -1148,10 +1247,13 @@ func rebootBlockPerNode(method, reason string, log logr.Logger, started func()) 
 			if strings.HasPrefix(command, "sh -c ") {
 				parts = []string{"sh", "-c", "echo b > /proc/sysrq-trigger"}
 			}
-			if started != nil {
-				started()
-			}
-			if err := runRebootCommand(parts[0], parts[1:]...); err == nil {
+			// started is once-wrapped at the invocation boundary: the
+			// FIRST successfully started command releases the barrier, a
+			// failed start keeps it held while the chain falls through,
+			// and a started-but-failing command falls through with the
+			// barrier already released (the next fallback runs or the
+			// exhausted chain ends the process).
+			if err := runRebootCommand(parts[0], parts[1:], started); err == nil {
 				return
 			}
 		}

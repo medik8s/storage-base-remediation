@@ -610,3 +610,49 @@ func TestStorageVerdictSurvivesBusyJournalAdmission(t *testing.T) {
 		t.Fatal("journal verdict still shows unhealthy, want the recovered verdict on disk")
 	}
 }
+
+// A conclusive (non-busy) recording failure settles the verdict write like
+// every other best-effort journal write - and it also settles any older
+// pending verdict it supersedes: leaving the obsolete entry behind would
+// let the observation cadence retry later write a stale verdict AFTER the
+// newer transition, leaving the disk with evidence the live state already
+// replaced.
+func TestSupersededPendingVerdictDoesNotSurviveAConclusiveFailure(t *testing.T) {
+	if err := initializeLogger("info"); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := bootunit.NewJournal(nodestatetest.TempStateDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent := &SBRAgent{journal: journal}
+	// A retained pending transition from an earlier busy refusal.
+	unhealthy := agent.verdictEntry(false)
+	agent.unrecordedVerdict = &unhealthy
+
+	// Corrupt the journal: every category fails closed, and the failure is
+	// conclusive - not an admission-busy refusal.
+	if err := os.WriteFile(journal.Path(), []byte("not a journal document"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A newer, DIFFERENT transition whose recording fails conclusively.
+	healthy := agent.verdictEntry(true)
+	agent.recordVerdictEntry(healthy)
+
+	agent.verdictWriteMutex.Lock()
+	pending := agent.unrecordedVerdict
+	agent.verdictWriteMutex.Unlock()
+	if pending != nil {
+		t.Fatalf("an obsolete pending verdict survived the newer conclusive failure: %+v", *pending)
+	}
+
+	// The cadence retry has nothing left to write.
+	agent.retryUnrecordedVerdict()
+	agent.verdictWriteMutex.Lock()
+	still := agent.unrecordedVerdict
+	agent.verdictWriteMutex.Unlock()
+	if still != nil {
+		t.Fatalf("the retry resurrected a settled verdict: %+v", *still)
+	}
+}

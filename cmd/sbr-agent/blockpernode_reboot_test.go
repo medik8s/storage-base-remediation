@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -501,4 +502,131 @@ func TestBlockPerNodeRebootLoopDoesNotCreditTimeTheProbeNeverAnswered(t *testing
 				"healthy storage", manager.ReportReason())
 		}
 	})
+}
+
+// The startup journal reads that were refused while another admitted
+// operation held the single slot do not stay unknown forever: the deferred
+// recovery retries them exactly once after the slot clears, adopts the
+// durable budget into the unknown-history ledger, and re-runs the strict
+// requested same-boot resume.
+func TestStartBlockPerNodeRebootManagerRecoversBusyStartupJournal(t *testing.T) {
+	if err := initializeLogger("debug"); err != nil {
+		t.Fatal(err)
+	}
+	scheme := bpnRebootScheme(t)
+	config := bpnTestConfig("ns")
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: bpnTestNodeName, UID: bpnTestNodeUID}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(config, node).Build()
+	journal := bpnJournal(t)
+
+	// Durable history the busy startup windows must eventually find: a
+	// counted autonomous charge and a retained requested record for the
+	// CURRENT boot.
+	if err := journal.WriteBudgetState(context.Background(), func(*budget.State) (*budget.State, error) {
+		charged := budget.State{SchemaVersion: budget.SchemaVersion, HistoryKnown: true}
+		charged.CurrentEpoch = &budget.Epoch{ID: "epoch-startup", AutonomousCharged: true}
+		charged.Attempts = []budget.Attempt{{
+			ID: "incident-startup", EpochID: "epoch-startup", Kind: budget.KindAutonomous,
+			NodeUID: string(bpnTestNodeUID), ConfigUID: bpnTestConfigUID,
+			BootID: currentHostBootID(), Counted: true,
+		}}
+		return &charged, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seededAccounting := func() *budget.State {
+		charged := budget.State{SchemaVersion: budget.SchemaVersion, HistoryKnown: true}
+		charged.CurrentEpoch = &budget.Epoch{ID: "epoch-startup", AutonomousCharged: true}
+		charged.Attempts = []budget.Attempt{{
+			ID: "incident-startup", EpochID: "epoch-startup", Kind: budget.KindAutonomous,
+			NodeUID: string(bpnTestNodeUID), ConfigUID: bpnTestConfigUID,
+			BootID: currentHostBootID(), Counted: true,
+		}}
+		return &charged
+	}
+	if err := journal.SaveRequestedDecision(context.Background(), bootunit.ArmingState{
+		Version: 1, Phase: bootunit.PhaseArmed, Source: bootunit.SourceRequested,
+		IncidentID: "cr-startup", NodeUID: string(bpnTestNodeUID), ConfigUID: bpnTestConfigUID,
+		BeforeBootID: currentHostBootID(),
+	}, bootunit.RequestedSaveHooks{
+		Accounting: seededAccounting,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold the journal's single admission slot deterministically while the
+	// startup reads run.
+	held := make(chan struct{})
+	holderDone := make(chan struct{})
+	go func() {
+		defer close(holderDone)
+		for {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+			err := journal.WriteBudgetState(ctx, func(*budget.State) (*budget.State, error) {
+				// Hold the slot without writing: a nil result commits no
+				// mutation, so the release leaves the seeded durable
+				// history exactly as the deferred recovery must find it.
+				<-held
+				return nil, nil
+			})
+			cancel()
+			if !errors.Is(err, bootunit.ErrJournalBusy) {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	// Shrink the bounded startup wait so the busy startup path completes
+	// quickly and the deferred recovery runs after the release below.
+	oldWait := journalStartupAdmissionWait
+	journalStartupAdmissionWait = 100 * time.Millisecond
+	defer func() { journalStartupAdmissionWait = oldWait }()
+
+	var rebootCommitted atomic.Bool
+	var events []string
+	var eventsMu sync.Mutex
+	manager, requestedExecutor, _ := startBlockPerNodeRebootManager(
+		context.Background(), journal, c, bpnTestNodeName, "cfg", "ns",
+		false, RebootMethodSystemctlReboot, func() {},
+		&rebootCommitted,
+		func(eventType, reason, message string) {
+			eventsMu.Lock()
+			events = append(events, reason)
+			eventsMu.Unlock()
+		},
+		nil, logger)
+	if manager == nil {
+		t.Fatal("a journal must produce a reboot manager")
+	}
+	if requestedExecutor == nil {
+		t.Fatal("the requested executor must exist")
+	}
+	if !manager.Ledger.HistoryUnknown() {
+		t.Fatal("the busy startup must leave the budget unknown until the slot clears")
+	}
+	if !manager.Ledger.PermitsAutonomous() {
+		t.Fatal("an unknown budget must permit while it is unknown")
+	}
+
+	// Clear the slot: the deferred recovery adopts the durable budget and
+	// resumes the retained same-boot request.
+	close(held)
+	<-holderDone
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) &&
+		(!requestedExecutor.OwnsChoiceOfBoot("cr-startup", currentHostBootID()) ||
+			manager.Ledger.HistoryUnknown()) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if manager.Ledger.HistoryUnknown() {
+		t.Fatal("the deferred recovery never adopted the durable budget")
+	}
+	if manager.Ledger.PermitsAutonomous() {
+		t.Fatal("the adopted autonomous charge must block further autonomous attempts")
+	}
+	if !requestedExecutor.OwnsChoiceOfBoot("cr-startup", currentHostBootID()) {
+		t.Fatal("the deferred recovery never resumed the strict same-boot requested choice")
+	}
 }

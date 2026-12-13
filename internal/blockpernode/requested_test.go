@@ -2328,6 +2328,86 @@ func TestRequestedExecutorRetryableRecordingHolds(t *testing.T) {
 	}
 }
 
+// The autonomous retention latches the shutdown coordinator at the moment
+// the decision is retained - before the arming write and the charge that
+// still separate it from the committed flag - so a shutdown deciding inside
+// that tail keeps the watchdog for the committed reset. A sealed
+// coordinator refuses the late latch exactly like a late requested claim.
+func TestAutoCommitLatchesPreservationAtRetention(t *testing.T) {
+	journal, err := bootunit.NewJournal(nodestatetest.TempStateDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger := budget.NewLedger(nil, nil)
+	coordinator := NewInvocationCoordinator()
+	latchedInCharge := false
+	chargeWrapped := false
+	manager := &RebootManager{
+		Journal:      journal,
+		NodeUID:      testRequestedNodeUID,
+		ConfigUID:    testRequestedConfigUID,
+		BootID:       func() string { return testRequestedBoot },
+		NewIncident:  func() (string, error) { return "incident-latch-1", nil },
+		NewEpoch:     func() (string, error) { return "local-epoch-1", nil },
+		Log:          logr.Discard(),
+		Reboot:       func(reason string) {},
+		Preservation: coordinator,
+		Ledger:       ledger,
+		LedgerChange: func(op func()) {
+			// The charge runs after the marker: by then the retention must
+			// have latched the coordinator, or a shutdown deciding during
+			// the journal tail would disarm the committed reset's fallback.
+			latchedInCharge = coordinator.ShutdownPreserved()
+			chargeWrapped = true
+			op()
+		},
+	}
+	if err := manager.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Commit(context.Background(), "combined outage"); err != nil {
+		t.Fatal(err)
+	}
+	if !chargeWrapped {
+		t.Fatal("the commit never charged through the ledger wrapper; the fixture lost its ledger wiring")
+	}
+	if !latchedInCharge {
+		t.Fatal("the retention decision did not latch the shutdown coordinator before the journal tail")
+	}
+	if !coordinator.ShutdownPreserved() {
+		t.Fatal("the committed reset lost its preservative latch")
+	}
+}
+
+// A sealed coordinator refuses the autonomous retention latch: a shutdown
+// that already sealed choice registration keeps its decision, exactly as it
+// would refuse a late requested claim.
+func TestAutoCommitLatchRefusesAfterSeal(t *testing.T) {
+	journal, err := bootunit.NewJournal(nodestatetest.TempStateDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator := NewInvocationCoordinator()
+	coordinator.Seal()
+	manager := &RebootManager{
+		Journal:      journal,
+		NodeUID:      testRequestedNodeUID,
+		ConfigUID:    testRequestedConfigUID,
+		BootID:       func() string { return testRequestedBoot },
+		NewIncident:  func() (string, error) { return "incident-latch-2", nil },
+		NewEpoch:     func() (string, error) { return "local-epoch-2", nil },
+		Log:          logr.Discard(),
+		Reboot:       func(reason string) {},
+		Preservation: coordinator,
+	}
+	if err := manager.Commit(context.Background(), "combined outage"); err != nil {
+		t.Fatal(err)
+	}
+	if coordinator.ShutdownPreserved() {
+		t.Fatal("a sealed shutdown received a late autonomous preservation latch")
+	}
+}
+
 // The autonomous arming marker is durable BEFORE the budget charge runs:
 // the charge's ledger-change wrapper asynchronously kicks the budget mirror,
 // whose admitted write would otherwise occupy the journal's single admission

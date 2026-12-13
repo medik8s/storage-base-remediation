@@ -1323,3 +1323,160 @@ func TestRecoveryEntrySuppressesUnknownHistoryForUnacceptedRequests(t *testing.T
 		}
 	})
 }
+
+// failingGetReader fails every read with a transient (non-NotFound,
+// non-hold) error, simulating an API that cannot answer the writer's own
+// bounded reads.
+type failingGetReader struct {
+	client.Reader
+}
+
+func (failingGetReader) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+	return errors.New("the live reads could not run")
+}
+
+// updateOnce's own preparation reads are bounded and best-effort, but they
+// are NOT patch attempts: when every round fails inside the writer's own
+// GET, the whole budget remains untouched and the recording stays
+// retryable - it must never reach the design's three-write exception with
+// zero patches sent.
+func TestBeforeBootIDWriterReadOnlyFailuresStayRetryable(t *testing.T) {
+	// The fixture builder asserts through the global Gomega handler, so a
+	// plain test registers the fail handler first.
+	RegisterFailHandler(Fail)
+	env := requestedSpecState()
+	recorder := &requestEventRecorder{}
+	env.reconciler.Recorder = recorder
+	env.reconciler.requestedWriter = &beforeBootIDWriter{
+		apiReader: failingGetReader{Reader: env.client},
+		status:    failingStatusWriter{},
+		wait:      func(time.Duration) {},
+	}
+	request := &medik8sv1alpha1.StorageBasedRemediation{}
+	if err := env.client.Get(context.Background(), client.ObjectKeyFromObject(env.remediation), request); err != nil {
+		t.Fatal(err)
+	}
+	permitted := func(context.Context) (blockpernode.RequestedLiveFacts, error) {
+		return blockpernode.RequestedLiveFacts{
+			CRUID: string(request.UID), NodeUID: string(requestedSpecNodeUID), ConfigUID: string(requestedSpecConfigUID),
+			BeforeBootID: "", Permitted: true,
+		}, nil
+	}
+	result := env.reconciler.requestedWriter.write(context.Background(), request,
+		env.reconciler.requestedStatusReporter(request),
+		requestedSpecBootID, requestedSpecBootID, permitted)
+	if result != blockpernode.BootIDWriteRetry {
+		t.Fatalf("result=%v; a read-only failure round must stay retryable", result)
+	}
+	if spent := env.reconciler.requestedWriter.attemptCount(string(request.UID), requestedSpecBootID); spent != 0 {
+		t.Fatalf("read-only rounds spent %d patch attempts", spent)
+	}
+	if exhaustions := recorder.exhausted(); len(exhaustions) != 0 {
+		t.Fatalf("a budgetless recording reported exhaustion: %v", exhaustions)
+	}
+}
+
+// A transient revalidation failure after a genuinely failed PATCH retries
+// while rounds and budget remain instead of abandoning the attempts: the
+// design's exception covers three SPENT writes, not one spent and two
+// abandoned.
+func TestBeforeBootIDWriterRetriesAfterSpentFailures(t *testing.T) {
+	// The fixture builder asserts through the global Gomega handler, so a
+	// plain test registers the fail handler first.
+	RegisterFailHandler(Fail)
+	env := requestedSpecState()
+	recorder := &requestEventRecorder{}
+	env.reconciler.Recorder = recorder
+	env.reconciler.requestedWriter = &beforeBootIDWriter{
+		apiReader: env.client,
+		status:    failingStatusWriter{},
+		wait:      func(time.Duration) {},
+	}
+	request := &medik8sv1alpha1.StorageBasedRemediation{}
+	if err := env.client.Get(context.Background(), client.ObjectKeyFromObject(env.remediation), request); err != nil {
+		t.Fatal(err)
+	}
+	round := 0
+	permitted := func(context.Context) (blockpernode.RequestedLiveFacts, error) {
+		round++
+		if round == 2 {
+			// The transient read failure arrives with a spent budget and
+			// a remaining round: the writer retries instead of returning.
+			return blockpernode.RequestedLiveFacts{}, errors.New("the live checks could not run")
+		}
+		return blockpernode.RequestedLiveFacts{
+			CRUID: string(request.UID), NodeUID: string(requestedSpecNodeUID), ConfigUID: string(requestedSpecConfigUID),
+			BeforeBootID: "", Permitted: true,
+		}, nil
+	}
+	result := env.reconciler.requestedWriter.write(context.Background(), request,
+		env.reconciler.requestedStatusReporter(request),
+		requestedSpecBootID, requestedSpecBootID, permitted)
+	if spent := env.reconciler.requestedWriter.attemptCount(string(request.UID), requestedSpecBootID); spent != 3 {
+		t.Fatalf("spent %d patch attempts; the retry must keep spending them until the budget runs out", spent)
+	}
+	// The terminal result on a failing writer is the bounded writer's own
+	// settlement (failed or unconfirmed both stand); the semantic contract
+	// under test is that the read blip between patches ONE and TWO spent
+	// nothing on reads and never abandoned the remaining budget.
+	if result != blockpernode.BootIDWriteFailed &&
+		result != blockpernode.BootIDWriteUnconfirmed {
+		t.Fatalf("result=%v; the failing writer ends on its spent budget", result)
+	}
+	if exhaustions := recorder.exhausted(); len(exhaustions) != 1 {
+		t.Fatalf("exhaustion reports = %d, want exactly one", len(exhaustions))
+	}
+}
+
+// A request retargeted between the revalidation and the writer's own read
+// fails the writer's gate: the original-ID write is bound to the CR version
+// whose target passed the full eligibility checks, and any change requeues
+// through fresh gates instead of patching the new target.
+func TestBeforeBootIDWriterGatesOnTargetChanges(t *testing.T) {
+	// The fixture builder asserts through the global Gomega handler, so a
+	// plain test registers the fail handler first.
+	RegisterFailHandler(Fail)
+	env := requestedSpecState()
+	live := &medik8sv1alpha1.StorageBasedRemediation{}
+	if err := env.client.Get(context.Background(), client.ObjectKeyFromObject(env.remediation), live); err != nil {
+		t.Fatal(err)
+	}
+	// The revalidation checks target A; the CR is then retargeted to B.
+	// The stale request object still speaks for target A.
+	annotationsCopy := map[string]string{}
+	for k, v := range live.Annotations {
+		annotationsCopy[k] = v
+	}
+	annotationsCopy["remediation.medik8s.io/node-name"] = "retargeted-node"
+	live.Annotations = annotationsCopy
+	if err := env.client.Update(context.Background(), live); err != nil {
+		t.Fatal(err)
+	}
+	stale := &medik8sv1alpha1.StorageBasedRemediation{}
+	if err := env.client.Get(context.Background(), client.ObjectKeyFromObject(env.remediation), stale); err != nil {
+		t.Fatal(err)
+	}
+	stale.Annotations = map[string]string{"remediation.medik8s.io/node-name": claimNodeName}
+	recorder := &requestEventRecorder{}
+	env.reconciler.Recorder = recorder
+	env.reconciler.requestedWriter = &beforeBootIDWriter{
+		apiReader: env.client,
+		status:    failingStatusWriter{},
+		wait:      func(time.Duration) {},
+	}
+	permitted := func(context.Context) (blockpernode.RequestedLiveFacts, error) {
+		return blockpernode.RequestedLiveFacts{
+			CRUID: string(stale.UID), NodeUID: string(requestedSpecNodeUID), ConfigUID: string(requestedSpecConfigUID),
+			BeforeBootID: "", Permitted: true,
+		}, nil
+	}
+	result := env.reconciler.requestedWriter.write(context.Background(), stale,
+		env.reconciler.requestedStatusReporter(stale),
+		requestedSpecBootID, requestedSpecBootID, permitted)
+	if result != blockpernode.BootIDWriteGateFailed {
+		t.Fatalf("result=%v; the retargeted request must fail the writer's gate", result)
+	}
+	if spent := env.reconciler.requestedWriter.attemptCount(string(stale.UID), requestedSpecBootID); spent != 0 {
+		t.Fatalf("a retargeted request consumed %d patch attempts", spent)
+	}
+}

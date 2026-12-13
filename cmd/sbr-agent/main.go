@@ -1997,6 +1997,12 @@ func (s *SBRAgent) heartbeatLoop() {
 				// Success - reset failure count and update status
 				s.recordHeartbeatSuccess()
 				s.resetFailureCount("heartbeat")
+				// Every successful heartbeat is also a retry point for a
+				// retained storage verdict: the healthy cadence never
+				// calls setSBRHealthy again once the state holds, so a
+				// busy-refused transition's evidence would otherwise wait
+				// for a state change that may never come.
+				s.retryUnrecordedVerdict()
 				// Only mark as healthy if it was previously unhealthy AND no remediation CR exists
 				// The regular SBR device loop will also update this
 				if !s.isSBRHealthy() {

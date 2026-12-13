@@ -230,6 +230,12 @@ func (s *SBRAgent) recordVerdictEntry(entry nodestate.ConditionEntry) {
 	default:
 		logger.Error(err, "Failed to record the storage verdict in the journal",
 			"reason", entry.Reason, "path", s.journal.Path())
+		// A conclusive (non-busy) failure settles THIS verdict like every
+		// other journal write - and it also settles any older pending one
+		// it supersedes: leaving the obsolete entry behind would let the
+		// cadence retry later write a stale verdict AFTER the newer one,
+		// leaving the disk with evidence the live state already replaced.
+		s.unrecordedVerdict = nil
 	}
 }
 

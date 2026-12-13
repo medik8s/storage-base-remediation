@@ -1921,7 +1921,7 @@ func TestBlockPerNodeRequestedRetrySemantics(t *testing.T) {
 			oldRunner := runRebootCommand
 			defer func() { runRebootCommand = oldRunner }()
 			var attempted [][]string
-			runRebootCommand = func(name string, args ...string) error {
+			runRebootCommand = func(name string, args []string, launched func()) error {
 				attempted = append(attempted, append([]string{name}, args...))
 				return errors.New("command failed")
 			}
@@ -1946,9 +1946,12 @@ func TestBlockPerNodeRequestedRetrySemantics(t *testing.T) {
 			defer func() { runRebootCommand = oldRunner }()
 			for success := 0; success < len(commands); success++ {
 				var seen [][]string
-				runRebootCommand = func(name string, args ...string) error {
+				runRebootCommand = func(name string, args []string, launched func()) error {
 					seen = append(seen, append([]string{name}, args...))
 					if len(seen)-1 == success {
+						if launched != nil {
+							launched()
+						}
 						return nil
 					}
 					return errors.New("command failed")
@@ -1971,7 +1974,7 @@ func TestBlockPerNodeRequestedRetrySemantics(t *testing.T) {
 			oldRunner := runRebootCommand
 			defer func() { runRebootCommand = oldRunner }()
 			start := time.Now()
-			runRebootCommand = func(string, ...string) error { return errors.New("command failed") }
+			runRebootCommand = func(string, []string, func()) error { return errors.New("command failed") }
 			func() {
 				defer func() { _ = recover() }()
 				rebootBlockPerNode(RebootMethodSystemctlReboot, "test", logr.Discard(), nil)
@@ -1985,7 +1988,7 @@ func TestBlockPerNodeRequestedRetrySemantics(t *testing.T) {
 			oldRunner := runRebootCommand
 			defer func() { runRebootCommand = oldRunner }()
 			ran := false
-			runRebootCommand = func(string, ...string) error {
+			runRebootCommand = func(string, []string, func()) error {
 				ran = true
 				return nil
 			}
@@ -1999,7 +2002,7 @@ func TestBlockPerNodeRequestedRetrySemantics(t *testing.T) {
 			oldRunner := runRebootCommand
 			defer func() { runRebootCommand = oldRunner }()
 			ran := false
-			runRebootCommand = func(string, ...string) error {
+			runRebootCommand = func(string, []string, func()) error {
 				ran = true
 				return nil
 			}
@@ -2020,7 +2023,7 @@ func TestBlockPerNodeRequestedRetrySemantics(t *testing.T) {
 			stalled := make(chan struct{})
 			var attempts int32
 			afterStall := int32(0)
-			runRebootCommand = func(string, ...string) error {
+			runRebootCommand = func(string, []string, func()) error {
 				n := atomic.AddInt32(&attempts, 1)
 				if n == 1 {
 					<-stalled
@@ -2065,7 +2068,7 @@ func TestBlockPerNodeRequestedRetrySemantics(t *testing.T) {
 			oldRunner := runRebootCommand
 			defer func() { runRebootCommand = oldRunner }()
 			var seen []string
-			runRebootCommand = func(name string, args ...string) error {
+			runRebootCommand = func(name string, args []string, launched func()) error {
 				seen = append(seen, strings.Join(append([]string{name}, args...), " "))
 				return errors.New("command failed")
 			}
@@ -2100,7 +2103,7 @@ func TestBlockPerNodeRequestedRetrySemantics(t *testing.T) {
 			// wrapper - a caller's recover cannot observe a panic on
 			// this separate goroutine either way.
 			if os.Getenv("SBR_REQUESTED_PANIC_CHILD") == "1" {
-				runRebootCommand = func(string, ...string) error { return errors.New("command failed") }
+				runRebootCommand = func(string, []string, func()) error { return errors.New("command failed") }
 				invocation := newChosenExecution(func(reason string, started func()) {
 					rebootBlockPerNode(RebootMethodSystemctlReboot, reason, logr.Discard(), started)
 				})
@@ -3649,5 +3652,66 @@ func TestShutdownDecisionIgnoresChoicelessCallers(t *testing.T) {
 				t.Fatal("the autonomous standby lost its protection")
 			}
 		})
+	})
+}
+
+// The exit barrier follows the command's ACTUAL start: a fallback whose
+// Start fails keeps the barrier held, the first successfully started
+// command releases it, and an exhausted chain releases nothing (the panic
+// ends the process, and the goroutine's return wrapper never marks an
+// unstarted invocation as started).
+func TestRebootBarrierFollowsTheActualCommandStart(t *testing.T) {
+	t.Run("the barrier releases at the first started fallback", func(t *testing.T) {
+		oldRunner := runRebootCommand
+		defer func() { runRebootCommand = oldRunner }()
+		var mu sync.Mutex
+		attempts := 0
+		firedOn := 0
+		runRebootCommand = func(_ string, _ []string, launched func()) error {
+			mu.Lock()
+			attempts++
+			current := attempts
+			mu.Unlock()
+			if current == 1 {
+				// A Start failure never launches: the caller falls
+				// through with the barrier still held.
+				return errors.New("start failed")
+			}
+			if launched != nil {
+				mu.Lock()
+				firedOn = current
+				mu.Unlock()
+				launched()
+			}
+			return nil
+		}
+		rebootBlockPerNode(RebootMethodSystemctlReboot, "test", logr.Discard(),
+			func() { /* the once-wrapper upstream would dedupe; raw here */ })
+		mu.Lock()
+		defer mu.Unlock()
+		if attempts < 2 {
+			t.Fatalf("attempts = %d, want the failed first command to fall through", attempts)
+		}
+		if firedOn != 2 {
+			t.Fatalf("the barrier released on attempt %d, want the first successfully started command", firedOn)
+		}
+	})
+
+	t.Run("an exhausted chain fires no start acknowledgment", func(t *testing.T) {
+		oldRunner := runRebootCommand
+		defer func() { runRebootCommand = oldRunner }()
+		fired := false
+		runRebootCommand = func(_ string, _ []string, launched func()) error {
+			return errors.New("start failed") // never launches
+		}
+		defer func() {
+			if recover() == nil {
+				t.Fatal("the exhausted chain must panic")
+			}
+			if fired {
+				t.Fatal("an unstarted chain released the barrier")
+			}
+		}()
+		rebootBlockPerNode(RebootMethodSystemctlReboot, "test", logr.Discard(), func() { fired = true })
 	})
 }

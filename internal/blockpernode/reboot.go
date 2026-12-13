@@ -532,6 +532,20 @@ func (m *RebootManager) Commit(ctx context.Context, reason string) error {
 	if m.transitions != nil && !m.transitions.retainAutonomous() {
 		return fmt.Errorf("refusing the autonomous reset: a requested choice was retained while the commit was preparing (incident %s)", incidentID)
 	}
+	// The retention latches the shutdown coordinator IMMEDIATELY - the
+	// commit's journal tail (the arming write, the charge) still separates
+	// this point from the committed flag's publication, and a shutdown
+	// that decides inside that tail must see the retained decision and
+	// keep the watchdog as the reset's fallback. The latch runs whether or
+	// not the shared choice state exists: the commit cannot fail between
+	// here and the latch's invoke, so this point is the decision's
+	// retention either way. The sealed-registration refusal mirrors
+	// MarkPreservedIfOpen: a commit retained after the shutdown sealed
+	// gets no late latch, exactly like a late requested claim. Idempotent
+	// with the resume and standby settles below.
+	if m.Preservation != nil {
+		m.Preservation.MarkPreservedIfOpen()
+	}
 	// The arming marker goes to the journal BEFORE the budget charge:
 	// charging through the ledger-change wrapper asynchronously kicks the
 	// budget mirror, whose admitted write can otherwise occupy the
