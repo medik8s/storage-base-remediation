@@ -19,6 +19,8 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -36,6 +38,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	medik8sv1alpha1 "github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
+	"github.com/medik8s/storage-based-remediation/v5/internal/blockpernode"
 	"github.com/medik8s/storage-based-remediation/v5/internal/mocks"
 	"github.com/medik8s/storage-based-remediation/v5/internal/noderestrictions"
 	"github.com/medik8s/storage-based-remediation/v5/internal/retry"
@@ -150,6 +153,20 @@ type SBRRemediationReconciler struct {
 	sbrConfigNamespace string
 
 	blockPerNode bool // true if the SBR device is in block-per-node mode, false if shared-slot mode
+
+	// requestedExecutor holds the host-owned requested-reboot executor once
+	// the process that owns the host lock activates the connection. nil
+	// until then: the peer manager starts before host ownership exists and
+	// reconciles without reaching host execution.
+	requestedExecutor atomic.Pointer[blockpernode.RequestedExecutor]
+
+	// requestedWriterOnce performs one-time initialization of the retained
+	// writer under the reconciler's four workers (F38, review round 4): no
+	// reconciliation may replace the process counter owner.
+	requestedWriterOnce sync.Once
+	// requestedWriter retains the process-scoped original-ID update counts
+	// across reconciliations (spec RR-05). Only the target path uses it.
+	requestedWriter *beforeBootIDWriter
 }
 
 // +kubebuilder:rbac:groups=storage-based-remediation.medik8s.io,resources=storagebasedremediations,verbs=get;list;watch;create;update;patch;delete

@@ -371,6 +371,18 @@ func (r *SBRRemediationReconciler) reconcileBlockPerNode(
 
 	nodeName := targetNodeName(remediation)
 
+	// Strict existing-choice recovery comes before EVERY target dispatch
+	// that can end this reconciliation early - including the deletion
+	// release below (F23, review round 3): a proven same-boot choice is a
+	// continuation that must survive a deletion observed after the saved
+	// choice (RR-10), so the deletion gate must not hide it. The entry
+	// never chooses, charges, saves, or invokes software; the deletion
+	// release and every new-action gate below keep their full force for
+	// requests without a proven continuation.
+	if nodeName == r.ownNodeName {
+		r.recoverRequestedChoice(ctx, remediation)
+	}
+
 	// A deleting request releases the restrictions it owns and lets its
 	// deletion finish. This runs before the Node lookup, the assignment
 	// lookup, any delay check, and any scan. Restrictions owned by another
@@ -478,6 +490,13 @@ func (r *SBRRemediationReconciler) reconcileBlockPerNode(
 	}
 	if wait > 0 {
 		return ctrl.Result{RequeueAfter: wait}, nil
+	}
+	if nodeName == r.ownNodeName {
+		// The target confirmed the cordon and acceptance. It continues
+		// into the requested-reboot protocol instead of stopping at
+		// cordon repair; a peer-written acceptance reaches the same
+		// entry.
+		return r.runRequestedExecution(ctx, remediation)
 	}
 	// The request is accepted. Keep verifying that its cordon stays: the
 	// design restores a cordon that was removed while the request is active.

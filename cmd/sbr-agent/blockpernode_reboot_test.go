@@ -77,9 +77,9 @@ func bpnTestConfig(namespace string) *v1alpha1.StorageBasedRemediationConfig {
 // Without a journal (openNodeJournal failed) there is no reset machinery: the
 // manager is nil and the committed flag stays false.
 func TestStartBlockPerNodeRebootManagerWithoutJournal(t *testing.T) {
-	manager, committed := startBlockPerNodeRebootManager(
+	manager, _, committed := startBlockPerNodeRebootManager(
 		context.Background(), nil, nil, bpnTestNodeName, "cfg", "ns",
-		false, RebootMethodSystemctlReboot, nil, &atomic.Bool{}, nil, logr.Discard())
+		false, RebootMethodSystemctlReboot, nil, &atomic.Bool{}, nil, nil, logr.Discard())
 
 	if manager != nil {
 		t.Fatal("a nil journal must not produce a reboot manager")
@@ -115,10 +115,10 @@ func TestStartBlockPerNodeRebootManagerResumesAndReports(t *testing.T) {
 	// The shared flag is what the process exit path consults: it must flip
 	// with the resume so a committed decision keeps the watchdog armed.
 	var rebootCommitted atomic.Bool
-	manager, committed := startBlockPerNodeRebootManager(
+	manager, _, committed := startBlockPerNodeRebootManager(
 		context.Background(), journal, c, bpnTestNodeName, "cfg", "ns",
 		false, RebootMethodSystemctlReboot, func() { stopFeed++ },
-		&rebootCommitted, realReporter, logr.Discard())
+		&rebootCommitted, realReporter, nil, logr.Discard())
 	if manager == nil {
 		t.Fatal("a journal must produce a reboot manager")
 	}
@@ -388,17 +388,17 @@ func TestStartBlockPerNodeRebootManagerGateOnlyWithBootUnit(t *testing.T) {
 	defer func() { *bootUnitEnabled = oldEnabled }()
 
 	*bootUnitEnabled = false
-	manager, _ := startBlockPerNodeRebootManager(
+	manager, _, _ := startBlockPerNodeRebootManager(
 		context.Background(), bpnJournal(t), c, bpnTestNodeName, "cfg", "ns",
-		false, RebootMethodSystemctlReboot, nil, &atomic.Bool{}, nil, logr.Discard())
+		false, RebootMethodSystemctlReboot, nil, &atomic.Bool{}, nil, nil, logr.Discard())
 	if manager == nil || manager.CreateFlag != nil {
 		t.Fatal("with the boot unit disabled the arming gate must not be wired")
 	}
 
 	*bootUnitEnabled = true
-	manager, _ = startBlockPerNodeRebootManager(
+	manager, _, _ = startBlockPerNodeRebootManager(
 		context.Background(), bpnJournal(t), c, bpnTestNodeName, "cfg", "ns",
-		false, RebootMethodSystemctlReboot, nil, &atomic.Bool{}, nil, logr.Discard())
+		false, RebootMethodSystemctlReboot, nil, &atomic.Bool{}, nil, nil, logr.Discard())
 	if manager == nil || manager.CreateFlag == nil {
 		t.Fatal("with the boot unit enabled the arming gate must be wired")
 	}

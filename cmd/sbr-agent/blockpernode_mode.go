@@ -85,30 +85,32 @@ func newBlockPerNodeClient(restConfig *rest.Config) (client.Client, error) {
 
 // startBlockPerNodePeerManager starts the API-side peer controller before the
 // local probe is opened. Its lifetime is tied to ctx, not to probe I/O. This
-// is the AGT-03 separation point; the full peer claim/cleanup policy remains
-// SAF-02/06/07/08/09 work.
+// is the AGT-03 separation point. The returned activation connects the
+// host-owned requested executor: the reconciler's target path stays inactive
+// until the host owner calls it, and a process without the host lock never
+// does.
 func startBlockPerNodePeerManager(
 	ctx context.Context,
 	restConfig *rest.Config,
 	nodeID uint16,
 	nodeName, configName, namespace string,
 	log logr.Logger,
-) error {
+) (func(*blockpernode.RequestedExecutor), error) {
 	if restConfig == nil {
 		var err error
 		restConfig, err = ctrl.GetConfig()
 		if err != nil {
-			return fmt.Errorf("get Kubernetes config: %w", err)
+			return nil, fmt.Errorf("get Kubernetes config: %w", err)
 		}
 	}
 	scheme, err := blockPerNodeScheme()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	ctrl.SetLogger(log)
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{Scheme: scheme})
 	if err != nil {
-		return fmt.Errorf("create peer manager: %w", err)
+		return nil, fmt.Errorf("create peer manager: %w", err)
 	}
 	reconciler := &controller.SBRRemediationReconciler{
 		Client: mgr.GetClient(),
@@ -129,7 +131,7 @@ func startBlockPerNodePeerManager(
 	// typed client-go Node client.
 	clientset, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
-		return fmt.Errorf("create Kubernetes clientset: %w", err)
+		return nil, fmt.Errorf("create Kubernetes clientset: %w", err)
 	}
 	reconciler.SetBlockPerNode(mgr.GetAPIReader(), noderestrictions.Writer{
 		Nodes: clientset.CoreV1().Nodes(),
@@ -141,14 +143,72 @@ func startBlockPerNodePeerManager(
 	})
 
 	if err := reconciler.SetupWithManager(mgr, namespace); err != nil {
-		return fmt.Errorf("setup peer controller: %w", err)
+		return nil, fmt.Errorf("setup peer controller: %w", err)
 	}
 	go func() {
 		if err := mgr.Start(ctx); err != nil && ctx.Err() == nil {
 			log.Error(err, "BlockPerNode peer manager stopped")
 		}
 	}()
-	return nil
+	return reconciler.SetRequestedExecutor, nil
+}
+
+// closeBlockPerNodeWatchdogOnShutdown is the exit path's watchdog decision.
+// A committed or resumed reboot decision has already stopped feeding, and the
+// armed watchdog is that reset's fallback: disarming - or closing, which on a
+// non-nowayout device is a magic-close disarm - would remove the reset
+// entirely while a stalled software reboot still waits. Keep the handle open
+// and let the hardware timeout or the reboot command finish the reset.
+// Without a chosen or resumed decision, a planned stop disarms the watchdog
+// through the verified path: a bare close never counts as disarm.
+// blockPerNodeShutdownPreserved is the watchdog-close decision's
+// indication (F35, review round 4). The coordinator's preservation latch
+// is read FIRST: it is monotonic and retained atomically with every
+// requested claim, so a chosen or resumed shutdown never reads false -
+// not across the pending-to-committed transition, and not before the
+// resumed commit callback runs. The autonomous committed flag remains the
+// second term: the autonomous path sets it at its own committed retention.
+// An ordinary shutdown with neither indication still closes through the
+// verified path below.
+func blockPerNodeShutdownPreserved(
+	rebootCommitted *atomic.Bool, coordinator *blockpernode.InvocationCoordinator,
+) bool {
+	// F45, review round 8: the recovery-side indications - the preserved
+	// latch, the autonomous standby, a recovery-in-flight pin, and the
+	// still-registered callers - read in ONE coordinator snapshot. The
+	// separate samples of the previous rounds could fall in the gap of a
+	// caller converting into its pin and read both terms absent while
+	// protection was continuously present. The related transfers -
+	// caller to pin, pin to standby - are each single critical sections,
+	// and the caller clears only after its successor indication installs,
+	// so the one-snapshot OR can never observe them simultaneously
+	// absent. The committed flag stays a separate monotonic read after
+	// the snapshot: it never clears, so the later read can only add
+	// protection, never lose it.
+	if coordinator != nil && coordinator.ShutdownProtection() {
+		return true
+	}
+	return rebootCommitted.Load()
+}
+
+func closeBlockPerNodeWatchdogOnShutdown(
+	wd mocks.WatchdogInterface, rebootCommitted bool,
+	report agentEventReporter, log logr.Logger,
+) {
+	if rebootCommitted {
+		log.Info("Reboot decision committed for this boot; the watchdog stays armed as the reset fallback")
+		return
+	}
+	if real, ok := wd.(*watchdog.Watchdog); ok {
+		if err := real.DisarmVerified(); err != nil {
+			log.Error(err, "Disarm BlockPerNode watchdog; the device may still be armed",
+				"reason", "WatchdogDisarmFailed")
+			report.warning("WatchdogDisarmFailed", err.Error())
+		}
+	}
+	if err := wd.Close(); err != nil {
+		log.Error(err, "Close BlockPerNode watchdog")
+	}
 }
 
 // runBlockPerNodeMode starts the peer manager first, then the private probe.
@@ -175,7 +235,8 @@ func runBlockPerNodeMode(
 			return fmt.Errorf("get Kubernetes config: %w", err)
 		}
 	}
-	if err := startBlockPerNodePeerManager(ctx, restConfig, nodeID, nodeName, configName, namespace, log); err != nil {
+	activateRequested, err := startBlockPerNodePeerManager(ctx, restConfig, nodeID, nodeName, configName, namespace, log)
+	if err != nil {
 		return err
 	}
 	observationClient, err := newBlockPerNodeClient(restConfig)
@@ -203,54 +264,104 @@ func runBlockPerNodeMode(
 	// after the decision - while a stalled software reboot waits - would
 	// cancel the reset the decision charged for.
 	var rebootCommitted atomic.Bool
-	// The journal is opened only after the host lock is held: the lock must
-	// precede the first mutable journal load.
-	journal := openNodeJournal(log)
+	// The chosen software invocation runs on the host owner's goroutine:
+	// its final panic terminates the process, its start gates the exit
+	// below, and it is never awaited to RETURN. The variables are
+	// declared before the defers so the exit closures see the wired
+	// values.
+	var requestedExecutor *blockpernode.RequestedExecutor
+	// The invocation coordination exists whether or not a journal does
+	// (F22): a new requested execution without a journal still owns the
+	// host, and its chosen invocation still must outlive the exit.
+	invocation := newChosenExecution(func(reason string) {
+		rebootBlockPerNode(rebootMethod, reason, log)
+	})
+	// The journal is opened only after the host lock is held: the lock
+	// must precede the first mutable journal load. The variable sits
+	// before the exit defer so the defer sees the opened journal.
+	var journal *bootunit.Journal
+	defer func() {
+		// The routine-exit body below is the same function the
+		// owner-exit test drives directly against a real lock.
+		blockPerNodeOwnerExit(journal, requestedExecutor, invocation)
+	}()
+	journal = openNodeJournal(log)
 	if journal == nil {
-		log.Info("BlockPerNode journal is unavailable; reboot history is Unknown until a later AGT-06/09 slice wires it")
+		log.Info("BlockPerNode journal is unavailable; reboot and request history stay unknown and unsaved," +
+			" and both reboot paths run from memory")
 	}
 	wd, wdCancel, wdDone := startBlockPerNodeWatchdog(
 		ctx, watchdogPath, detectOnly, *watchdogTestOnly, reportLifecycleEvent, log)
 	if wd != nil {
 		defer func() {
-			// A committed or resumed reboot decision has already stopped
-			// feeding, and the armed watchdog is that reset's fallback:
-			// disarming - or closing, which on a non-nowayout device is a
-			// magic-close disarm - would remove the reset entirely while a
-			// stalled software reboot still waits. Keep the handle open and
-			// let the hardware timeout or the reboot command finish the
-			// reset.
-			if rebootCommitted.Load() {
-				log.Info("Reboot decision committed for this boot; the watchdog stays armed as the reset fallback")
-				return
+			// Sealing choice registration runs BEFORE the watchdog-close
+			// decision (F31): a claim in flight at shutdown either
+			// registered before this seal, or it refuses afterwards. The
+			// decision below reads the TRANSITION-PROOF preservation
+			// latch first (F35, review round 4): the latch is retained
+			// atomically with every claim whose existence preserves this
+			// boot's shutdown - a registered software invocation or an
+			// already-claimed zero-software resume - and it is never
+			// cleared, so it cannot disappear across the
+			// pending-to-committed transition the committed-flag-plus-
+			// pending-count read could miss. The autonomous committed
+			// flag stays the second term for the autonomous path.
+			invocation.coordinator.Seal()
+			// The bounded recovery callers resolve BEFORE the close
+			// decision (F42, review round 7): a caller whose proof was
+			// still in flight - or whose pin mark had not yet run - can
+			// no longer slip past the decision, because the decision
+			// waits for the caller span to end and then reads the
+			// resolved state. Admission closed with the seal above
+			// (F44), so the drained set is stable. The wait is capped,
+			// never waits for detached journal operations, and its
+			// expiry is SAFE rather than racy (F45): an unresolved
+			// caller stays in the callers term of the one-snapshot
+			// decision, so expiry protects - the correctness of the
+			// cap does NOT rest on any sum of the callers' individual
+			// bounded windows. The device timer bounds nothing here:
+			// the feeder stays alive through this whole sequence
+			// (F46).
+			invocation.coordinator.ResolveRecoveryCallers(recoveryCallerResolutionLimit)
+			preserved := blockPerNodeShutdownPreserved(&rebootCommitted, invocation.coordinator)
+			// S3a - the feeder stop and JOIN run between the decision
+			// and the device operations (F47, review round 9): the real
+			// DisarmVerified contract requires the feeder goroutine to
+			// be stopped and joined before disarm, because the fields
+			// it mutates are unsynchronized and its keepalive write can
+			// interleave with the disarm magic-close sequence. The
+			// feeder stayed alive through the seal, the resolution, and
+			// the decision (F46) - so the device timer stayed fed for
+			// exactly those steps - and now the join ends the feeder
+			// before any device operation begins. The join spans only
+			// the remainder of the feeder's in-flight pet at the
+			// supportable pet interval: for a three-second device with
+			// a pet interval at a quarter of the timeout, the margin
+			// between the joined feeder's last pet and the verified
+			// disarm is bounded by the join plus one pet interval -
+			// well inside the device's remaining budget - so the F46
+			// counterexample stays refuted. A preserved choice skips
+			// the device operations entirely below and keeps its armed
+			// device with its watchdog action.
+			if wdCancel != nil {
+				wdCancel()
+				<-wdDone
 			}
-			// A planned stop must disarm the watchdog through the verified
-			// path: a bare close never counts as disarm. The feeder has
-			// already stopped; the cancel defer below runs first.
-			if real, ok := wd.(*watchdog.Watchdog); ok {
-				if err := real.DisarmVerified(); err != nil {
-					log.Error(err, "Disarm BlockPerNode watchdog; the device may still be armed",
-						"reason", "WatchdogDisarmFailed")
-					reportLifecycleEvent.warning("WatchdogDisarmFailed", err.Error())
-				}
-			}
-			if err := wd.Close(); err != nil {
-				log.Error(err, "Close BlockPerNode watchdog")
-			}
-		}()
-	}
-	if wdCancel != nil {
-		defer func() {
-			wdCancel()
-			<-wdDone
+			closeBlockPerNodeWatchdogOnShutdown(wd, preserved, reportLifecycleEvent, log)
 		}()
 	}
 
 	serveBlockPerNodeMetrics(log)
 	configEvent := bpnConfigEventReporter(observationClient, configName, namespace, log)
-	rebootManager, committed := startBlockPerNodeRebootManager(
+	rebootManager, requestedExecutor, committed := startBlockPerNodeRebootManager(
 		ctx, journal, observationClient, nodeName, configName, namespace,
-		detectOnly, rebootMethod, wdCancel, &rebootCommitted, configEvent, log)
+		detectOnly, rebootMethod, wdCancel, &rebootCommitted, configEvent, invocation, log)
+	// The requested connection activates after the host owner exists. The
+	// peer manager keeps running with the connection inactive before this
+	// point, and a process without the host lock never activates it.
+	if activateRequested != nil {
+		activateRequested(requestedExecutor)
+	}
 	// The boot unit gate for the NEXT boot opens after a durable journal
 	// write (RecordRunning), under the same host lock and journal this path
 	// already owns.
@@ -514,7 +625,15 @@ func startBlockPerNodeWatchdog(
 		}
 		wd = real
 	}
-	wdCtx, cancel := context.WithCancel(ctx)
+	// The feeder detaches from the caller's cancellation (F46, review
+	// round 8): the petting must continue through the shutdown
+	// protocol's caller resolution and close decision - an ordinary
+	// choiceless exit verified-disarms a freshly fed device, and a
+	// preserved exit leaves a fed device armed - so a canceled mode
+	// context must never starve the watchdog. Feeding stops through
+	// this cancel alone: the chosen path's stopFeeding hook, or the
+	// exit sequence after the close decision.
+	wdCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -554,11 +673,31 @@ const bpnIdentityLookupTimeout = 10 * time.Second
 // API-loss evaluation, so healthy nodes consume no API calls.
 type blockPerNodeAPIOutage func(storageUnhealthy bool) (apiUnavailable, combinedOutage bool)
 
-// startBlockPerNodeRebootManager loads the journal budget and any reboot
-// decision recorded for this boot. A decision recorded in the boot that is
-// still running is resumed: feeding stays withheld so the armed watchdog
-// completes the reboot, and the incident is reported (event on the SBR
-// configuration object plus the resumed-decisions counter).
+// journalStartupTimeout bounds the startup journal reads (the budget recovery,
+// the reboot-decision read, and the state-root initialization on open). A
+// stalled disk must not block the agent's startup forever: an expired read
+// leaves unknown history, the admission stays occupied until the real read
+// returns, and later journal calls are refused while it is.
+const journalStartupTimeout = 2 * time.Second
+
+// startBlockPerNodeRebootManager wires the host owner's shared ledger, the
+// requested executor, and - only when a journal exists - the autonomous
+// reboot manager.
+//
+// The ledger is memory-only and shared by both decision paths, built with
+// the selected nil persistence callback: the requested path's charges keep
+// the autonomous accounting intact, and the accounting owner marks the
+// transitions and mirrors them to the journal in bounded admitted writes -
+// never synchronously on a charging path. A nil journal leaves the requested
+// executor fully available: history is unknown and saves report failure,
+// but choices, feed stops, and software execution do not depend on the
+// journal.
+//
+// A requested decision recorded in the still-running boot resumes through the
+// strict retained record: feeding stays withheld so an armed watchdog
+// completes the reboot, no software command runs, and the decision is
+// reported. A journal recorded in an earlier boot is evidence for the boot
+// unit, and a loose Node-only match never resumes a requested record.
 func startBlockPerNodeRebootManager(
 	ctx context.Context,
 	journal *bootunit.Journal,
@@ -569,16 +708,53 @@ func startBlockPerNodeRebootManager(
 	wdCancel context.CancelFunc,
 	rebootCommitted *atomic.Bool,
 	configEvent func(eventType, reason, message string),
+	invocation *chosenExecution,
 	log logr.Logger,
-) (*blockpernode.RebootManager, func() bool) {
+) (*blockpernode.RebootManager, *blockpernode.RequestedExecutor, func() bool) {
 	if rebootCommitted == nil {
 		rebootCommitted = &atomic.Bool{}
 	}
 	committed := rebootCommitted
-	if journal == nil {
-		return nil, committed.Load
+
+	var recovered *budget.State
+	if journal != nil {
+		loadCtx, cancel := context.WithTimeout(ctx, journalStartupTimeout)
+		state, err := journal.ReadBudgetState(loadCtx)
+		cancel()
+		if err != nil {
+			log.Error(err, "Cannot read the reset-budget ledger; running with unknown history")
+		}
+		recovered = state
 	}
 	nodeUID, configUID := blockPerNodeIdentity(ctx, c, nodeName, configName, namespace, log)
+	// One memory-only ledger for both paths: the selected nil persistence
+	// callback keeps the ledger free of synchronous I/O, and the
+	// accounting owner owns the mirror of the accounting transitions.
+	ledger, accounting := newBlockPerNodeLedger(journal, recovered, nodeUID, log)
+
+	// The shared choice-transition state is CONSTRUCTED and attached to
+	// the requested executor BEFORE either recovery path runs (F21): the
+	// requested startup resume below installs its recovered choice into
+	// this same state, and the manager attaches it afterwards without
+	// resetting anything. A state attached only after recovery would lose
+	// the recovered claim and let a later autonomous commit proceed
+	// despite the established same-boot choice.
+	shared := blockpernode.NewChoiceState()
+	requestedExecutor := newBlockPerNodeRequestedExecutor(
+		journal, ledger, accounting,
+		wdCancel, rebootCommitted, configEvent, invocation, log)
+	requestedExecutor.UseChoiceState(shared)
+	if journal != nil {
+		resumeCtx, cancel := context.WithTimeout(ctx, journalStartupTimeout)
+		requestedExecutor.ResumeJournalChoice(resumeCtx, nodeUID, configUID)
+		cancel()
+	}
+
+	if journal == nil {
+		// No autonomous decision machinery without a journal; the
+		// requested executor above is the only reboot path.
+		return nil, requestedExecutor, committed.Load
+	}
 	manager := &blockpernode.RebootManager{
 		Journal: journal, NodeUID: nodeUID, ConfigUID: configUID,
 		BootID:      currentHostBootID,
@@ -601,9 +777,34 @@ func startBlockPerNodeRebootManager(
 						arming.IncidentID, arming.Source))
 			}
 		},
-		Reboot: func(reason string) { rebootBlockPerNode(rebootMethod, reason, log) },
+		Reboot:       func(reason string) { rebootBlockPerNode(rebootMethod, reason, log) },
+		Ledger:       ledger,
+		LedgerChange: accounting.transition,
 	}
-	if err := manager.Load(ctx); err != nil {
+	// The manager attaches the SAME shared state the requested recovery
+	// already installed its claims into: whichever path claims first holds
+	// the boot's decision, the other path's commits refuse or abort
+	// instead of replacing the marker or invoking a second command. The
+	// report branch reads the atomically protected Committed flag, so the
+	// decision loop and the reconciliation goroutine share it safely
+	// without holding the transition lock during callbacks or execution.
+	manager.UseChoiceState(shared)
+	// OtherChosen reads the SAME atomic flag the shutdown decision reads
+	// (F43, review round 7): the manager's internal latch can precede the
+	// shared flag by a few instructions inside commitLatch, and a pin
+	// clear that trusted the internal latch could run while the decision
+	// still reads false. The shared flag is the one fact both observe.
+	requestedExecutor.OtherChosen = committed.Load
+	// The autonomous commit settles the requested standby through the
+	// host owner's coordinator (F43). A journal-less or invocation-less
+	// construction wires no coordination, like every other invocation
+	// use in this constructor.
+	if invocation != nil {
+		manager.Preservation = invocation.coordinator
+	}
+	loadCtx, cancel := context.WithTimeout(ctx, journalStartupTimeout)
+	defer cancel()
+	if err := manager.Load(loadCtx); err != nil {
 		log.Error(err, "Cannot load the BlockPerNode reboot journal")
 	}
 	// The arming gate belongs to the boot unit: with the unit disabled
@@ -616,7 +817,7 @@ func startBlockPerNodeRebootManager(
 	if manager.Committed() {
 		committed.Store(true)
 	}
-	return manager, committed.Load
+	return manager, requestedExecutor, committed.Load
 }
 
 // blockPerNodeIdentity binds the journal budget and the reboot decision to
@@ -832,9 +1033,67 @@ func runBlockPerNodeRebootLoop(
 	}
 }
 
-// rebootBlockPerNode executes the configured reset after the decision is
-// durable. The command list mirrors the shared-mode executeSelfFencing
-// fallbacks; nothing here may run before Commit persisted the decision.
+// runRebootCommand executes one fallback command. It is a package variable
+// so the retry-semantics tests can replace command execution only; every
+// argument and condition stays the production one.
+var runRebootCommand = func(name string, args ...string) error {
+	return exec.Command(name, args...).Run()
+}
+
+// recoveryCallerResolutionLimit bounds the close-side wait for in-flight
+// recovery callers (F42, review round 7). The bound is PRACTICAL, not a
+// correctness argument: an expiry with unresolved callers preserves
+// through the callers term of the one-snapshot decision (F45, review
+// round 8's cap ruling), so safety never depends on callers resolving
+// within this figure and no sum of individually bounded caller windows is
+// claimed here (round 9 corrected the earlier claim).
+const recoveryCallerResolutionLimit = 15 * time.Second
+
+// blockPerNodeOwnerExit is the host owner's routine-exit body before the
+// lock release. It seals journal admission, keeps the host lock until
+// admitted work actually returns - a replacement process must not acquire
+// the lock and start a competing journal operation while this process still
+// can - and, when a requested choice is retained, holds the lock until the
+// chosen software invocation started independently. Journal idleness can
+// become visible before the waiting requested caller received its save
+// result, so the exit cannot rely on admitted-work completion alone. A
+// stalled command is never awaited; the watchdog and software execution act
+// independently of this wait.
+func blockPerNodeOwnerExit(
+	journal *bootunit.Journal,
+	requestedExecutor *blockpernode.RequestedExecutor,
+	invocation *chosenExecution,
+) {
+	// Choice registration seals first and idempotently (F31): after this
+	// point no new claim retains a choice or registers an invocation, so
+	// the waits below observe a complete registration state.
+	if invocation != nil {
+		invocation.coordinator.Seal()
+	}
+	if journal != nil {
+		journal.SealAdmission()
+		journal.WaitForAdmittedWork()
+	}
+	// The invocation wait below runs whether or not a journal exists
+	// (F22): a new chosen request in a journal-less host still owns the
+	// exit window. It waits only for NEW choices' invocations to START -
+	// each such choice marked a pending invocation before its journal
+	// save. A resumed choice marks nothing: same-boot recovery invokes
+	// zero software callbacks and never holds the exit. A stalled
+	// command is never awaited, because the mark clears when the
+	// invocation goroutine begins.
+	if invocation != nil && requestedExecutor != nil {
+		invocation.coordinator.Wait()
+	}
+}
+
+// rebootBlockPerNode executes the configured reset after a permitted choice
+// is retained. The command list mirrors the shared-mode executeSelfFencing
+// fallbacks. The autonomous Commit retains its choice before it invokes
+// this adapter; the requested path retains its choice and stops feeds
+// before the best-effort journal save and invokes this adapter even when
+// that save failed or was refused - requested persistence is best effort
+// and never a precondition of the reboot.
 func rebootBlockPerNode(method, reason string, log logr.Logger) {
 	switch method {
 	case RebootMethodNone:
@@ -854,7 +1113,7 @@ func rebootBlockPerNode(method, reason string, log logr.Logger) {
 			if strings.HasPrefix(command, "sh -c ") {
 				parts = []string{"sh", "-c", "echo b > /proc/sysrq-trigger"}
 			}
-			if err := exec.Command(parts[0], parts[1:]...).Run(); err == nil {
+			if err := runRebootCommand(parts[0], parts[1:]...); err == nil {
 				return
 			}
 		}

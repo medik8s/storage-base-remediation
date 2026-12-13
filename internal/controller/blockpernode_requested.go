@@ -1,0 +1,520 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	medik8sv1alpha1 "github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
+	"github.com/medik8s/storage-based-remediation/v5/internal/blockpernode"
+	"github.com/medik8s/storage-based-remediation/v5/internal/bootunit"
+)
+
+// Bounds for one original-ID update and its follow-up live read, and the
+// pause between unsuccessful attempts (spec RR-05).
+const (
+	beforeBootIDCallTimeout   = 2 * time.Second
+	beforeBootIDRetryDelay    = time.Second
+	beforeBootIDWriteAttempts = 3
+)
+
+// reasonBootIDRecordingExhausted reports that the bounded writer spent its
+// process-scoped update attempts without a confirmation.
+const reasonBootIDRecordingExhausted = "RequestedBootIDRecordingExhausted"
+
+// SetRequestedExecutor activates the requested connection between this
+// reconciler and the host-owned requested executor. The caller must be the
+// process that holds the exclusive host lock: activation is what gives
+// accepted target requests access to the host's watchdog and journal.
+func (r *SBRRemediationReconciler) SetRequestedExecutor(executor *blockpernode.RequestedExecutor) {
+	r.requestedExecutor.Store(executor)
+}
+
+// requestedConnection returns the active requested executor, or nil while the
+// connection is inactive: before the host owner wires it, in the operator's
+// own reconciler, and in a process that lost the host lock.
+func (r *SBRRemediationReconciler) requestedConnection() *blockpernode.RequestedExecutor {
+	return r.requestedExecutor.Load()
+}
+
+// runRequestedExecution drives one accepted target request through the
+// host-owned requested executor. The reconciler has just confirmed the
+// cordon and the acceptance; the executor re-verifies every permission fact
+// through fresh live reads before any new choice, because cached acceptance
+// is never permission.
+func (r *SBRRemediationReconciler) runRequestedExecution(
+	ctx context.Context, remediation *medik8sv1alpha1.StorageBasedRemediation,
+) (ctrl.Result, error) {
+	return r.executeRequestedWith(ctx, remediation, true)
+}
+
+// recoverRequestedChoice gives a target request that the new-action gates
+// would HOLD a chance to establish a strict same-boot continuation FIRST
+// (F23): a proven choice is a recovery fact, not a new decision, so it
+// must surface before the retiring-assignment, queued, and detect-only
+// gates that stop new actions. The normal gates stay untouched for new
+// choices: this entry charges nothing, saves nothing, and invokes nothing.
+func (r *SBRRemediationReconciler) recoverRequestedChoice(
+	ctx context.Context, remediation *medik8sv1alpha1.StorageBasedRemediation,
+) {
+	_, _ = r.executeRequestedWith(ctx, remediation, false)
+}
+
+func (r *SBRRemediationReconciler) executeRequestedWith(
+	ctx context.Context, remediation *medik8sv1alpha1.StorageBasedRemediation, newChoices bool,
+) (ctrl.Result, error) {
+	executor := r.requestedConnection()
+	if executor == nil {
+		// No host owner in this process: keep the cordon loop only.
+		return ctrl.Result{RequeueAfter: cordonRepairRecheck}, nil
+	}
+	// One writer, installed once, for the process lifetime (F38, review
+	// round 4): the reconciler runs four workers, and every request shares
+	// one counter owner. sync.Once serializes the installation, and the
+	// later per-request wiring only fills fields that a non-test writer
+	// leaves nil - a second request can never replace the writer, so no
+	// reconciliation can lose another request's retained update counts.
+	r.requestedWriterOnce.Do(func() {
+		if r.requestedWriter == nil {
+			r.requestedWriter = &beforeBootIDWriter{}
+		}
+		if r.requestedWriter.apiReader == nil {
+			r.requestedWriter.apiReader = r.apiReader
+		}
+		if r.requestedWriter.wait == nil {
+			r.requestedWriter.wait = time.Sleep
+		}
+		if r.requestedWriter.status == nil {
+			r.requestedWriter.status = r.Status()
+		}
+	})
+	writer := r.requestedWriter
+	// The reporting callback is REQUEST-LOCAL execution state (F38): it
+	// lives on this call's callback value, never on the shared writer, so
+	// one request's exhausted-recording report can never fire on another
+	// request's Event object.
+	report := r.requestedStatusReporter(remediation)
+
+	facts := blockpernode.RequestedLiveFacts{
+		CRUID:        string(remediation.UID),
+		NodeUID:      string(remediation.Status.NodeUID),
+		ConfigUID:    string(remediation.Status.ConfigUID),
+		BeforeBootID: remediation.Status.BeforeBootID,
+	}
+	cb := blockpernode.RequestedCallbacks{
+		LiveChecks: func(checkCtx context.Context) (blockpernode.RequestedLiveFacts, error) {
+			return verifyRequestedGates(checkCtx, r, client.ObjectKeyFromObject(remediation), remediation.UID)
+		},
+		WriteBeforeBootID: func(_ context.Context, bootID, value string) blockpernode.BootIDWriteResult {
+			return writer.write(ctx, remediation, report, bootID, value, func(revalCtx context.Context) (blockpernode.RequestedLiveFacts, error) {
+				return verifyRequestedGates(revalCtx, r, client.ObjectKeyFromObject(remediation), remediation.UID)
+			})
+		},
+		Report: report,
+	}
+	var (
+		outcome blockpernode.RequestedOutcome
+		err     error
+	)
+	if newChoices {
+		outcome, err = executor.Execute(ctx, cb)
+	} else {
+		if facts.NodeUID == "" || facts.ConfigUID == "" {
+			// Unbound identities match nothing: no continuation.
+			return ctrl.Result{}, nil
+		}
+		// The recovery-only entry applies the original-record comparison
+		// without the new-choice gates.
+		outcome, err = executor.RecoverExistingChoice(ctx, facts, blockpernode.RequestedCallbacks{
+			WriteBeforeBootID: cb.WriteBeforeBootID,
+			Report:            cb.Report,
+		})
+		if err != nil {
+			// Recovery is best effort: a transient read error never
+			// holds the request's other work.
+			return ctrl.Result{}, nil
+		}
+		switch outcome {
+		case blockpernode.RequestedExecuted, blockpernode.RequestedHeld:
+			// No continuation surfaced.
+			return ctrl.Result{}, nil
+		}
+	}
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	switch outcome {
+	case blockpernode.RequestedExecuted,
+		blockpernode.RequestedResumed,
+		blockpernode.RequestedAlreadyChosen:
+		// The chosen request keeps its cordon verified while the host
+		// acts; nothing here needs a faster requeue.
+		return ctrl.Result{RequeueAfter: cordonRepairRecheck}, nil
+	default:
+		// Held, skipped, and deferred states can change: recheck.
+		return ctrl.Result{RequeueAfter: pendingRequestRecheck}, nil
+	}
+}
+
+// requestedStatusReporter returns a best-effort Event reporter for the
+// affected CR. A nil recorder is a no-op: a failed delivery never gates or
+// reverses a permitted chosen reboot.
+func (r *SBRRemediationReconciler) requestedStatusReporter(
+	remediation *medik8sv1alpha1.StorageBasedRemediation,
+) func(eventType, reason, message string) {
+	return func(eventType, reason, message string) {
+		if r.Recorder != nil {
+			r.Recorder.Event(remediation, eventType, reason, message)
+		}
+	}
+}
+
+// verifyRequestedGates re-reads the request, its Node, and its configuration
+// live, and reports whether every permission fact of spec RR-02 held. A
+// failed gate is not an error: the request is held, and the state can change.
+// No origin, creator, template, or owner reference is checked: a manually
+// created eligible request reaches execution exactly like an NHC one.
+func verifyRequestedGates(
+	ctx context.Context, r *SBRRemediationReconciler,
+	key client.ObjectKey, crUID types.UID,
+) (blockpernode.RequestedLiveFacts, error) {
+	live := &medik8sv1alpha1.StorageBasedRemediation{}
+	if err := r.apiReader.Get(ctx, key, live); err != nil {
+		if apierrors.IsNotFound(err) {
+			return blockpernode.RequestedLiveFacts{}, fmt.Errorf("%w: request %s no longer exists", errCannotAct, key)
+		}
+		return blockpernode.RequestedLiveFacts{}, fmt.Errorf("get request %s: %w", key, err)
+	}
+	if live.UID != crUID {
+		return blockpernode.RequestedLiveFacts{}, fmt.Errorf("%w: request %s was replaced", errCannotAct, key)
+	}
+	nodeName := targetNodeName(live)
+	facts := blockpernode.RequestedLiveFacts{
+		CRUID:        string(live.UID),
+		NodeUID:      string(live.Status.NodeUID),
+		ConfigUID:    string(live.Status.ConfigUID),
+		BeforeBootID: live.Status.BeforeBootID,
+	}
+	if !live.DeletionTimestamp.IsZero() {
+		return facts, nil
+	}
+	if !controllerutil.ContainsFinalizer(live, SBRRemediationFinalizer) {
+		return facts, nil
+	}
+	if !acceptedCondition(live) {
+		return facts, nil
+	}
+	if facts.NodeUID == "" || facts.ConfigUID == "" {
+		// Empty identities are not wildcards; an unbound request is
+		// not a verified one.
+		return facts, nil
+	}
+
+	node := &corev1.Node{}
+	if err := r.apiReader.Get(ctx, types.NamespacedName{Name: nodeName}, node); err != nil {
+		if apierrors.IsNotFound(err) {
+			return facts, fmt.Errorf("%w: Node %q does not exist", errCannotAct, nodeName)
+		}
+		return facts, fmt.Errorf("get Node %q: %w", nodeName, err)
+	}
+	if node.UID != live.Status.NodeUID {
+		return facts, nil
+	}
+	if !node.Spec.Unschedulable {
+		return facts, nil
+	}
+
+	config, err := r.assignedConfig(ctx, node)
+	if err != nil {
+		if isHoldError(err) {
+			// A missing, conflicting, or retiring assignment holds
+			// the request; the state can change back.
+			return facts, nil
+		}
+		return facts, err
+	}
+	if config.UID != live.Status.ConfigUID {
+		// Only the configuration the request is bound to can permit
+		// the choice; a replacement cannot take over a bound request.
+		return facts, nil
+	}
+	if !config.Spec.IsBlockPerNodeMode() {
+		return facts, nil
+	}
+	if config.Spec.GetDetectOnlyMode() {
+		// The target observed detect-only mode before the choice.
+		return facts, nil
+	}
+
+	active, err := r.isActiveRequest(ctx, live)
+	if err != nil {
+		return facts, err
+	}
+	if !active {
+		// A queued request acquires no original boot ID; it waits for
+		// its turn under the global creation-and-UID order.
+		return facts, nil
+	}
+	facts.Permitted = true
+	return facts, nil
+}
+
+// isHoldError reports whether err leaves the request waiting on a changeable
+// state instead of failing the reconciliation.
+func isHoldError(err error) bool {
+	return errors.Is(err, errNoActiveAssignment) ||
+		errors.Is(err, errBindingMismatch) ||
+		errors.Is(err, errCannotAct)
+}
+
+// beforeBootIDWriter records validated boot IDs into the live CR status under
+// the process-scoped limits of spec RR-05. The update count is retained
+// across reconciliations, keyed by the CR UID and the current boot, so an
+// outer reconcile loop cannot grant a fresh set of attempts.
+type beforeBootIDWriter struct {
+	apiReader client.Reader
+	status    client.StatusWriter
+	// wait pauses between unsuccessful attempts. Tests inject a recorder.
+	wait func(time.Duration)
+
+	mu       sync.Mutex
+	attempts map[string]int
+}
+
+// bootIDWriteKey identifies one recording budget: the request and the boot.
+func bootIDWriteKey(crUID, bootID string) string {
+	return crUID + "\x00" + bootID
+}
+
+// write records value into the live CR status of one remediation. The value
+// is validated before any update; an existing nonempty different value is
+// never changed or removed; every API call - the revalidation, the update,
+// and the follow-up read - carries its own two-second deadline; and at most
+// three conditional status patches run for this process, request, and boot.
+func (w *beforeBootIDWriter) write(
+	ctx context.Context,
+	remediation *medik8sv1alpha1.StorageBasedRemediation,
+	report func(eventType, reason, message string),
+	bootID, value string,
+	revalidate func(context.Context) (blockpernode.RequestedLiveFacts, error),
+) blockpernode.BootIDWriteResult {
+	if !bootunit.ValidBootID(value) {
+		// An invalid value never reaches the CR field, and never
+		// counts as an update attempt.
+		return blockpernode.BootIDWriteInvalidValue
+	}
+	last := blockpernode.BootIDWriteFailed
+	attempted := false
+	// Rounds bound the loop even when reads fail without consuming the
+	// update budget: three rounds run at most, and only successful
+	// preparation plus a conditional patch spends budget.
+	for round := 0; round < beforeBootIDWriteAttempts && w.attemptCount(string(remediation.UID), bootID) < beforeBootIDWriteAttempts; round++ {
+		// Revalidation is one bounded call like every other: the
+		// whole recording loop shares the two-second per-call limit.
+		revalCtx, cancel := context.WithTimeout(ctx, beforeBootIDCallTimeout)
+		facts, err := revalidate(revalCtx)
+		cancel()
+		if err != nil {
+			if isHoldError(err) {
+				// A known failed gate - absence, replacement,
+				// deletion, missing Node - stops the recording
+				// and any new choice; it is never a recording
+				// failure.
+				return blockpernode.BootIDWriteGateFailed
+			}
+			// The fresh checks could not run: a transient read
+			// failure. The earlier verified request stands; a later
+			// reconciliation retries with the remaining budget.
+			if attempted {
+				w.reportExhausted(remediation, report, last)
+			}
+			return last
+		}
+		if !facts.Permitted {
+			// A known failed gate stops recording and the choice.
+			return blockpernode.BootIDWriteGateFailed
+		}
+		if facts.BeforeBootID == value {
+			// A read never consumes the update count; the intended
+			// value is already live and confirms everything.
+			return blockpernode.BootIDWriteConfirmed
+		}
+		if facts.BeforeBootID != "" {
+			// Another writer recorded a different original. It
+			// stays untouched.
+			return blockpernode.BootIDWriteForeignValue
+		}
+
+		result := w.updateOnce(ctx, remediation, bootID, value)
+		attempted = true
+		switch result {
+		case blockpernode.BootIDWriteConfirmed,
+			blockpernode.BootIDWriteGateFailed,
+			blockpernode.BootIDWriteForeignValue:
+			return result
+		}
+		last = result
+		// The pause runs only when another attempt remains: the budget
+		// never adds a trailing sleep.
+		if w.attemptCount(string(remediation.UID), bootID) < beforeBootIDWriteAttempts {
+			w.wait(beforeBootIDRetryDelay)
+		}
+	}
+	w.reportExhausted(remediation, report, last)
+	return last
+}
+
+// reportExhausted reports that the bounded update budget is spent through
+// the REQUEST-LOCAL reporter it receives (F38): the shared writer holds no
+// reporting state, so concurrent requests can never report on each other.
+func (w *beforeBootIDWriter) reportExhausted(
+	remediation *medik8sv1alpha1.StorageBasedRemediation,
+	report func(eventType, reason, message string), last blockpernode.BootIDWriteResult,
+) {
+	if report == nil {
+		return
+	}
+	report("Warning", reasonBootIDRecordingExhausted, fmt.Sprintf(
+		"Recording the original boot ID for remediation %s spent its update attempts (%s); the request is not blocked by this",
+		remediation.UID, last))
+}
+
+// updateOnce performs one conditional status patch and classifies its
+// result. An uncertain response is checked through a live read before it
+// becomes unconfirmed. Only the actual conditional status patch consumes the
+// update budget; every read - including the read that prepares the patch -
+// leaves the budget unchanged. The patch carries an explicit UID
+// precondition next to the object version, and it changes only
+// status.beforeBootID.
+func (w *beforeBootIDWriter) updateOnce(
+	ctx context.Context,
+	remediation *medik8sv1alpha1.StorageBasedRemediation,
+	bootID, value string,
+) blockpernode.BootIDWriteResult {
+	live := &medik8sv1alpha1.StorageBasedRemediation{}
+	readCtx, cancel := context.WithTimeout(ctx, beforeBootIDCallTimeout)
+	defer cancel()
+	if err := w.apiReader.Get(readCtx, client.ObjectKeyFromObject(remediation), live); err != nil {
+		if apierrors.IsNotFound(err) {
+			// A known absent request is a failed gate, not a
+			// transient recording failure (F09, review round 1).
+			return blockpernode.BootIDWriteGateFailed
+		}
+		return blockpernode.BootIDWriteFailed
+	}
+	if gate := gateFromLivePrerequisites(live, remediation.UID); gate != blockpernode.BootIDWriteConfirmed {
+		return gate
+	}
+	if live.Status.BeforeBootID != "" && live.Status.BeforeBootID != value {
+		return blockpernode.BootIDWriteForeignValue
+	}
+	// The raw merge patch states both preconditions explicitly - the
+	// expected UID, which the API server enforces as immutable metadata,
+	// and the object version - and changes only status.beforeBootID.
+	patchData := []byte(fmt.Sprintf(
+		`{"metadata":{"uid":%q,"resourceVersion":%q},"status":{"beforeBootID":%q}}`,
+		string(live.UID), live.ResourceVersion, value))
+	// The budget is consumed immediately before the actual patch.
+	w.countAttempt(string(remediation.UID), bootID)
+	writeCtx, writeCancel := context.WithTimeout(context.Background(), beforeBootIDCallTimeout)
+	defer writeCancel()
+	if w.status == nil {
+		return blockpernode.BootIDWriteFailed
+	}
+	err := w.status.Patch(writeCtx, live, client.RawPatch(types.MergePatchType, patchData))
+	switch {
+	case err == nil:
+		return blockpernode.BootIDWriteConfirmed
+	case apierrors.IsConflict(err):
+		// A version conflict requires fresh identities, eligibility,
+		// and saved-value checks before another update; the outer loop
+		// revalidates.
+		return blockpernode.BootIDWriteFailed
+	case apierrors.IsInvalid(err), apierrors.IsBadRequest(err):
+		// The UID precondition failed, or the API rejected the write:
+		// a known failed gate, not a recording failure (F12/F09).
+		return blockpernode.BootIDWriteGateFailed
+	default:
+		// An uncertain response: a live read decides whether the
+		// intended value landed.
+		return w.confirmAfterUncertain(ctx, remediation, value)
+	}
+}
+
+// gateFromLivePrerequisites checks the request's live state in the writer's
+// own reads: the incarnation, the deletion timestamp, and the finalizer.
+// Known absence, replacement, deletion, or a removed finalizer is a gate
+// failure that stops the recording and any new choice - never a mere
+// recording failure. BootIDWriteConfirmed doubles as the zero "no gate
+// failed" value here.
+func gateFromLivePrerequisites(
+	live *medik8sv1alpha1.StorageBasedRemediation, expectedUID types.UID,
+) blockpernode.BootIDWriteResult {
+	if live.UID != expectedUID {
+		return blockpernode.BootIDWriteGateFailed
+	}
+	if !live.DeletionTimestamp.IsZero() {
+		return blockpernode.BootIDWriteGateFailed
+	}
+	if !controllerutil.ContainsFinalizer(live, SBRRemediationFinalizer) {
+		return blockpernode.BootIDWriteGateFailed
+	}
+	return blockpernode.BootIDWriteConfirmed
+}
+
+// confirmAfterUncertain reads the live CR once more. Finding the intended
+// value confirms the update without another write.
+func (w *beforeBootIDWriter) confirmAfterUncertain(
+	ctx context.Context, remediation *medik8sv1alpha1.StorageBasedRemediation, value string,
+) blockpernode.BootIDWriteResult {
+	readCtx, cancel := context.WithTimeout(ctx, beforeBootIDCallTimeout)
+	defer cancel()
+	live := &medik8sv1alpha1.StorageBasedRemediation{}
+	if err := w.apiReader.Get(readCtx, client.ObjectKeyFromObject(remediation), live); err != nil {
+		if apierrors.IsNotFound(err) {
+			// A known absent request is a failed gate, not an
+			// unconfirmed write (F09, review round 1).
+			return blockpernode.BootIDWriteGateFailed
+		}
+		return blockpernode.BootIDWriteUnconfirmed
+	}
+	if gate := gateFromLivePrerequisites(live, remediation.UID); gate != blockpernode.BootIDWriteConfirmed {
+		return gate
+	}
+	if live.Status.BeforeBootID == value {
+		return blockpernode.BootIDWriteConfirmed
+	}
+	if live.Status.BeforeBootID != "" {
+		return blockpernode.BootIDWriteForeignValue
+	}
+	return blockpernode.BootIDWriteUnconfirmed
+}
+
+// countAttempt reserves one update attempt for the process, request, and
+// boot.
+func (w *beforeBootIDWriter) countAttempt(crUID, bootID string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.attempts == nil {
+		w.attempts = make(map[string]int)
+	}
+	w.attempts[bootIDWriteKey(crUID, bootID)]++
+	return w.attempts[bootIDWriteKey(crUID, bootID)]
+}
+
+// attemptCount reports the update attempts spent for the process, request,
+// and boot. The count survives across reconciliations.
+func (w *beforeBootIDWriter) attemptCount(crUID, bootID string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.attempts[bootIDWriteKey(crUID, bootID)]
+}

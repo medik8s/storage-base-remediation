@@ -56,20 +56,31 @@ func (j *Journal) RecordCleanShutdown(ctx context.Context) error {
 // setShutdownState writes state into the journal, seeding an absent journal
 // and refusing an untrusted one.
 func (j *Journal) setShutdownState(ctx context.Context, state nodestate.ShutdownState) error {
+	_, err := runAdmitted(&j.exec, ctx, func(workCtx context.Context) (struct{}, error) {
+		return struct{}{}, j.setShutdownStateOp(workCtx, state)
+	})
+	return err
+}
+
+func (j *Journal) setShutdownStateOp(ctx context.Context, state nodestate.ShutdownState) error {
 	res, err := j.store.Load(ctx)
 	if err != nil {
 		return fmt.Errorf("read journal before recording %q: %w", state, err)
 	}
 	switch {
 	case res.Status == nodestate.StatusAbsent:
-		doc := nodestate.NewDocument(nodestate.ComponentSBR)
+		doc := j.reconstructDocument(nil)
 		doc.Agent.Shutdown = state
-		return j.store.Write(ctx, doc)
+		if err := j.store.Write(ctx, doc); err != nil {
+			return err
+		}
+		j.rememberTrusted(doc)
+		return nil
 	case !res.Status.Trusted():
 		return fmt.Errorf("cannot record %q on %s journal: %w", state, res.Status, res.Cause)
 	}
 
-	_, err = j.store.Update(ctx, func(doc *nodestate.Document) error {
+	updated, err := j.store.Update(ctx, func(doc *nodestate.Document) error {
 		if doc.Agent.Shutdown == state {
 			// An agent restarted by the kubelet must not rewrite the
 			// journal on every start; the value is already correct.
@@ -78,7 +89,11 @@ func (j *Journal) setShutdownState(ctx context.Context, state nodestate.Shutdown
 		doc.Agent.Shutdown = state
 		return nil
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	j.rememberTrusted(updated)
+	return nil
 }
 
 // RecordIO appends one storage-operation observation to the journal's
@@ -91,6 +106,13 @@ func (j *Journal) setShutdownState(ctx context.Context, state nodestate.Shutdown
 // history is refused for the same reason arming is: the record would sit next
 // to state nobody can trust.
 func (j *Journal) RecordIO(ctx context.Context, entry nodestate.IOEntry) error {
+	_, err := runAdmitted(&j.exec, ctx, func(workCtx context.Context) (struct{}, error) {
+		return struct{}{}, j.recordIOOp(workCtx, entry)
+	})
+	return err
+}
+
+func (j *Journal) recordIOOp(ctx context.Context, entry nodestate.IOEntry) error {
 	if entry.TS.IsZero() {
 		entry.TS = time.Now()
 	}
@@ -101,18 +123,26 @@ func (j *Journal) RecordIO(ctx context.Context, entry nodestate.IOEntry) error {
 	}
 	switch {
 	case res.Status == nodestate.StatusAbsent:
-		doc := nodestate.NewDocument(nodestate.ComponentSBR)
+		doc := j.reconstructDocument(nil)
 		doc.IO = append(doc.IO, entry)
-		return j.store.Write(ctx, doc)
+		if err := j.store.Write(ctx, doc); err != nil {
+			return err
+		}
+		j.rememberTrusted(doc)
+		return nil
 	case !res.Status.Trusted():
 		return fmt.Errorf("cannot record I/O on %s journal: %w", res.Status, res.Cause)
 	}
 
-	_, err = j.store.Update(ctx, func(doc *nodestate.Document) error {
+	updated, err := j.store.Update(ctx, func(doc *nodestate.Document) error {
 		doc.IO = append(doc.IO, entry)
 		return nil
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	j.rememberTrusted(updated)
+	return nil
 }
 
 // RecordCondition records the agent's view of one condition it owns — for
@@ -140,27 +170,43 @@ func (j *Journal) RecordCondition(ctx context.Context, entry nodestate.Condition
 		entry.LastTransitionTime = now
 	}
 
+	_, err := runAdmitted(&j.exec, ctx, func(workCtx context.Context) (struct{}, error) {
+		return struct{}{}, j.recordConditionOp(workCtx, entry)
+	})
+	return err
+}
+
+func (j *Journal) recordConditionOp(ctx context.Context, entry nodestate.ConditionEntry) error {
 	res, err := j.store.Load(ctx)
 	if err != nil {
 		return fmt.Errorf("read journal before recording condition %q: %w", entry.Type, err)
 	}
 	switch {
 	case res.Status == nodestate.StatusAbsent:
-		doc := nodestate.NewDocument(nodestate.ComponentSBR)
+		doc := j.reconstructDocument(nil)
 		doc.SetCondition(entry)
-		return j.store.Write(ctx, doc)
+		if err := j.store.Write(ctx, doc); err != nil {
+			return err
+		}
+		j.rememberTrusted(doc)
+		return nil
 	case !res.Status.Trusted():
 		return fmt.Errorf("cannot record condition %q on %s journal: %w", entry.Type, res.Status, res.Cause)
 	}
+	j.rememberTrusted(res.Document)
 	if cur, ok := res.Document.Condition(entry.Type); ok && cur.Status == entry.Status {
 		// The verdict is already recorded. SetCondition would carry the old
 		// transition time forward, but the write itself buys nothing.
 		return nil
 	}
 
-	_, err = j.store.Update(ctx, func(doc *nodestate.Document) error {
+	updated, err := j.store.Update(ctx, func(doc *nodestate.Document) error {
 		doc.SetCondition(entry)
 		return nil
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	j.rememberTrusted(updated)
+	return nil
 }

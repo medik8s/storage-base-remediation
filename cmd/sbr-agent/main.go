@@ -3119,22 +3119,29 @@ func runBlockInit(devicePath string, ioTimeout time.Duration, log logr.Logger) e
 
 // openNodeJournal opens the single node-local journal used by the agent and
 // the pre-kubelet boot unit. A nil journal is a deliberate no-op for modes
-// that do not write node-local state.
+// that do not write node-local state. The journal is constructed first - it
+// resolves paths only - and the state-directory initialization runs through
+// the journal's admission under a bounded startup wait: admission must
+// precede the first journal filesystem access, an expired wait leaves the
+// initialization running with admission occupied, and the host owner keeps
+// wiring (including the requested connection) on its own schedule.
 func openNodeJournal(logger logr.Logger) *bootunit.Journal {
 	if !*journalEnabled {
 		logger.Info("Node-local journal is not enabled; shutdown state, storage outcomes and reboot decisions are not recorded",
 			"path", bootunit.HostStateRoot)
 		return nil
 	}
-	if err := bootunit.EnsureStateRoot(); err != nil {
-		logger.Error(err, "Cannot secure the node-local state directory; the journal will likely be unavailable",
-			"path", bootunit.HostStateRoot)
-	}
 	journal, err := bootunit.NewJournal("")
 	if err != nil {
 		logger.Error(err, "Cannot open the node-local journal; shutdown state and storage health will not be recorded",
 			"path", bootunit.HostStateRoot)
 		return nil
+	}
+	initCtx, cancel := context.WithTimeout(context.Background(), journalStartupTimeout)
+	defer cancel()
+	if err := journal.InitializeStateRoot(initCtx); err != nil {
+		logger.Error(err, "Cannot secure the node-local state directory within the startup wait; the journal stays available and its history stays unknown until the initialization ends",
+			"path", bootunit.HostStateRoot)
 	}
 	return journal
 }
