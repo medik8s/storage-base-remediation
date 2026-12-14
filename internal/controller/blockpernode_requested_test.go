@@ -1301,6 +1301,57 @@ func TestRecoveryEntrySuppressesUnknownHistoryForUnacceptedRequests(t *testing.T
 		}
 	})
 
+	t.Run("a request accepted after suppression still reports once", func(t *testing.T) {
+		// Ran's exact scenario: the pre-dispatch recovery entry reads an
+		// unavailable journal while the request is unaccepted - the report
+		// is held. The request is then accepted, and the accepted Execute
+		// pass must still deliver the unknown-history fact exactly once:
+		// the held report must not have consumed the executor's
+		// once-per-request dedup slot.
+		env := requestedSpecState(func(r *medik8sv1alpha1.StorageBasedRemediation, _ *corev1.Node, _ *medik8sv1alpha1.StorageBasedRemediationConfig) {
+			r.Status.Conditions = nil // unaccepted at the recovery pass
+		})
+		env.history.readErr = errors.New("no journal document exists")
+		recorder := &requestEventRecorder{}
+		env.reconciler.Recorder = recorder
+
+		// The unaccepted recovery pass: quiet.
+		live := &medik8sv1alpha1.StorageBasedRemediation{}
+		if err := env.client.Get(context.Background(), client.ObjectKeyFromObject(env.remediation), live); err != nil {
+			t.Fatal(err)
+		}
+		env.reconciler.recoverRequestedChoice(context.Background(), live)
+		for _, e := range recorder.events {
+			if e.reason == reasonRequestedJournalHistoryUnknown {
+				t.Fatalf("the unaccepted pass reported unknown history: %+v", e)
+			}
+		}
+
+		// The request is accepted, and the accepted path delivers the fact
+		// exactly once despite the earlier suppressed read of the same
+		// unavailable journal.
+		live.Status.Conditions = []metav1.Condition{{
+			Type: string(medik8sv1alpha1.SBRRemediationConditionAccepted), Status: metav1.ConditionTrue,
+			Reason: reasonTargetConfirmedCordon, Message: "The target confirmed the cordon of its own Node",
+		}}
+		if err := env.client.Status().Update(context.Background(), live); err != nil {
+			t.Fatal(err)
+		}
+		before := len(recorder.events)
+		if err := env.drive(); err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, e := range recorder.events[before:] {
+			if e.reason == reasonRequestedJournalHistoryUnknown {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Fatalf("unknown-history reports after acceptance = %d, want exactly one - the suppressed pass consumed the dedup slot", count)
+		}
+	})
+
 	t.Run("accepted request reports the unknown history once", func(t *testing.T) {
 		env := requestedSpecState()
 		env.history.readErr = errors.New("no journal document exists")

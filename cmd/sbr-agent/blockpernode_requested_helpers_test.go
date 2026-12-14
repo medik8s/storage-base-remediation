@@ -296,7 +296,7 @@ func (h *bpnRequestedHost) rebootCount() int {
 func newBpnRequestedEnvAt(t *testing.T, dir string, maxDocumentBytes int) *bpnRequestedEnv {
 	t.Helper()
 	env := &bpnRequestedEnv{t: t, host: &bpnRequestedHost{}, boot: bpnRequestedBoot}
-	t.Cleanup(env.accountingQuiesce)
+	t.Cleanup(env.ownerTeardown)
 	fs := newBpnControlledFS()
 	env.fs = fs
 	var journal *bootunit.Journal
@@ -395,17 +395,6 @@ func (e *bpnRequestedEnv) wireWithJournal(journal *bootunit.Journal) {
 // test's temporary state directory reaches no cleanup race. It is a bounded
 // wait on observable accounting state, not on private journal flags.
 func (e *bpnRequestedEnv) accountingQuiesce() {
-	if e.journal != nil {
-		// Quiesce the journal FIRST: its admission executor runs admitted
-		// work on detached goroutines that keep writing after their caller
-		// returns, and the test's temp directory is removed right after
-		// this hook - an in-flight write racing RemoveAll is exactly the
-		// "directory not empty" CI failure class. Sealing refuses new work
-		// and draining waits for the admitted operation to actually
-		// return, so the teardown finds a genuinely idle journal.
-		e.journal.SealAdmission()
-		e.journal.WaitForAdmittedWork()
-	}
 	if e.accounting == nil {
 		return
 	}
@@ -418,6 +407,26 @@ func (e *bpnRequestedEnv) accountingQuiesce() {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// ownerTeardown is the JOURNAL-OWNING environment's final teardown: the
+// accounting drains first, then the journal seals and drains. Sealing
+// refuses new admitted work and the drain waits for the admitted
+// operation's detached goroutine to actually return - an in-flight write
+// racing the temp directory's RemoveAll is exactly the "directory not
+// empty" CI failure class this exists to close. ONLY the owner runs
+// this: replacement environments share the owner's journal, and
+// replacement() also calls accountingQuiesce MID-TEST as the
+// process-death join - sealing on either path would hand a sealed
+// journal to the next user (the CI failure this function's split from
+// accountingQuiesce fixes). The owner's cleanup runs at the test
+// function's end, after every subtest and replacement is done.
+func (e *bpnRequestedEnv) ownerTeardown() {
+	e.accountingQuiesce()
+	if e.journal != nil {
+		e.journal.SealAdmission()
+		e.journal.WaitForAdmittedWork()
 	}
 }
 

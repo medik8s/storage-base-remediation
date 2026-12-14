@@ -2544,3 +2544,59 @@ func TestAutoCommitRetentionSurvivesSealBeforePublication(t *testing.T) {
 		t.Fatal("the decided close read lost the retained decision's protection")
 	}
 }
+
+// The unknown-history dedup map records DELIVERED reports only. A
+// suppressed report (the pre-dispatch recovery entry on an unaccepted
+// request) must not consume the once-per-request slot: the accepted
+// Execute pass that follows must still deliver the fact exactly once.
+func TestRequestedExecutorSuppressedUnknownHistoryDoesNotConsumeTheDedupSlot(t *testing.T) {
+	h := newRequestedExecutorHarness(t)
+	h.history.readErr = errors.New("journal admission busy")
+
+	// The unaccepted recovery entry holds the report.
+	events := 0
+	cb := h.callbacks("", true)
+	cb.SuppressUnknownHistory = true
+	cb.Report = func(eventType, reason, message string) {
+		h.mu.Lock()
+		h.events = append(h.events, reason+": "+message)
+		h.mu.Unlock()
+	}
+	if _, err := h.executor.RecoverExistingChoice(context.Background(), h.newFacts(), cb); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range h.recordedEvents() {
+		if strings.Contains(e, "RequestedJournalHistoryUnknown") {
+			events++
+		}
+	}
+	if events != 0 {
+		t.Fatalf("the suppressed pass delivered %d unknown-history reports", events)
+	}
+
+	// The accepted Execute pass delivers it exactly once - the suppression
+	// did not consume the dedup slot.
+	if _, err := h.executor.Execute(context.Background(), h.callbacks("", true)); err != nil {
+		t.Fatal(err)
+	}
+	events = 0
+	for _, e := range h.recordedEvents() {
+		if strings.Contains(e, "RequestedJournalHistoryUnknown") {
+			events++
+		}
+	}
+	if events != 1 {
+		t.Fatalf("unknown-history reports after the accepted pass = %d, want exactly one", events)
+	}
+}
+
+// newFacts returns the harness's standard identity set for the recovery
+// entry, which takes its facts from the caller.
+func (h *requestedExecutorHarness) newFacts() RequestedLiveFacts {
+	return RequestedLiveFacts{
+		CRUID:        testRequestedCRUID,
+		NodeUID:      testRequestedNodeUID,
+		ConfigUID:    testRequestedConfigUID,
+		BeforeBootID: "",
+	}
+}

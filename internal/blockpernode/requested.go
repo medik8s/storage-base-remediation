@@ -118,6 +118,17 @@ type RequestedCallbacks struct {
 	// Report delivers one requested-path Event on the affected CR. It is
 	// best effort: a failed delivery never blocks or reverses anything.
 	Report func(eventType, reason, message string)
+	// SuppressUnknownHistory holds the unknown-history REPORT for a
+	// request that is not actionable yet (the pre-dispatch recovery entry
+	// on an unaccepted CR). The FACT stays true and, crucially, the
+	// once-per-request dedup flag stays UNSET: the dedup is the
+	// delivered-once bookkeeping, and a suppressed report was never
+	// delivered - a later accepted pass must still be able to report the
+	// unknown history exactly once. Suppressing at the Report callback
+	// instead (dropping the event after the flag was set) would
+	// permanently silence the fact for the request, which is precisely
+	// the bug this field exists to prevent.
+	SuppressUnknownHistory bool
 }
 
 // RequestedOutcome classifies one requested execution.
@@ -951,6 +962,13 @@ func (e *RequestedExecutor) reportStartupUnknownHistory(incidentID string, err e
 
 func (e *RequestedExecutor) reportUnknownHistory(cb RequestedCallbacks, facts RequestedLiveFacts, err error) {
 	if err == nil {
+		return
+	}
+	if cb.SuppressUnknownHistory {
+		// The fact is real but the request is not actionable yet. Hold the
+		// report WITHOUT touching the dedup map: the map records
+		// DELIVERED reports, and this one never reached anyone - a later
+		// accepted pass must still deliver it once.
 		return
 	}
 	e.mu.Lock()

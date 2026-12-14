@@ -145,28 +145,23 @@ func (r *SBRRemediationReconciler) executeRequestedWith(
 			return ctrl.Result{}, nil
 		}
 		// The recovery-only entry applies the original-record comparison
-		// without the new-choice gates. Its Report drops ONE fact for
-		// requests that have not been accepted yet: the unknown-history
-		// warning would fire through the pre-dispatch recovery read for
-		// every fresh request on a node whose journal is absent or busy -
-		// before the request is even actionable, and in detect-only mode.
-		// The conflict and malformed evidence reports stay: they describe
-		// records that exist. Once a request is accepted, Execute's own
-		// report keeps the unknown-history fact exactly as before, and a
-		// later accepted pass re-reports it once.
-		recoveryReport := cb.Report
-		if recoveryReport != nil && !acceptedCondition(remediation) {
-			inner := recoveryReport
-			recoveryReport = func(eventType, reason, message string) {
-				if reason == reasonRequestedJournalHistoryUnknown {
-					return
-				}
-				inner(eventType, reason, message)
-			}
-		}
+		// without the new-choice gates. It holds the unknown-history
+		// REPORT for requests that are not actionable yet: the warning
+		// would fire through the pre-dispatch recovery read for every
+		// fresh request on a node whose journal is absent or busy -
+		// before the request is even accepted, and in detect-only mode.
+		// The hold is expressed as the executor's SuppressUnknownHistory
+		// flag, NOT a Report-callback filter: the executor's dedup map
+		// records DELIVERED reports, and filtering at the callback would
+		// set the once-per-request flag while swallowing the event -
+		// permanently silencing the fact for a request that later becomes
+		// accepted. With the flag, the unaccepted pass holds the report
+		// without consuming the once-per-request slot, and the accepted
+		// Execute pass still reports the unknown history exactly once.
 		outcome, err = executor.RecoverExistingChoice(ctx, facts, blockpernode.RequestedCallbacks{
-			WriteBeforeBootID: cb.WriteBeforeBootID,
-			Report:            recoveryReport,
+			WriteBeforeBootID:      cb.WriteBeforeBootID,
+			Report:                 cb.Report,
+			SuppressUnknownHistory: !acceptedCondition(remediation),
 		})
 		if err != nil {
 			// Recovery is best effort: a transient read error never
