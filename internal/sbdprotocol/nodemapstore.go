@@ -67,16 +67,37 @@ func (s *FileNodeMapStore) Load() ([]byte, error) {
 }
 
 // Save writes node map data atomically using write-to-temp-then-rename.
+//
+// The temporary file is UNIQUE per call: multiple writers legitimately
+// target the same mapping file (every node manager on a shared SBR device
+// persists to the same <device>-nodemap path, on one host or several), and
+// a FIXED temporary name races - one writer's rename consumes the
+// temporary file another writer just created, and that writer's rename
+// fails with ENOENT and reports the mapping as lost. A unique name makes
+// every writer's rename consume only its own file, so concurrent saves
+// serialize through the rename itself and every call either lands its own
+// consistent copy or cleanly conflicts with a newer one.
 func (s *FileNodeMapStore) Save(data []byte) error {
 	// Create the directory if it doesn't exist
 	if err := os.MkdirAll(filepath.Dir(s.filePath), 0755); err != nil {
 		return fmt.Errorf("failed to create directory for node mapping file: %w", err)
 	}
 
-	// Write data to temporary file first, then rename (atomic operation)
-	tempFilePath := s.filePath + ".tmp"
-	if err := os.WriteFile(tempFilePath, data, 0644); err != nil {
+	// Write data to a uniquely named temporary file in the target
+	// directory, then rename it into place atomically.
+	temp, err := os.CreateTemp(filepath.Dir(s.filePath), filepath.Base(s.filePath)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("failed to create temporary file for node mapping: %w", err)
+	}
+	tempFilePath := temp.Name()
+	if _, err := temp.Write(data); err != nil {
+		_ = temp.Close()
+		_ = os.Remove(tempFilePath)
 		return fmt.Errorf("failed to write node mapping to temporary file %s: %w", tempFilePath, err)
+	}
+	if err := temp.Close(); err != nil {
+		_ = os.Remove(tempFilePath)
+		return fmt.Errorf("failed to close temporary node mapping file %s: %w", tempFilePath, err)
 	}
 
 	// Atomic rename to final location
