@@ -598,6 +598,14 @@ type SBRAgent struct {
 	// it so no loop tick can outlive the agent's shutdown and race
 	// whatever happens after (device closes, test teardown).
 	peerMonitorDone chan struct{}
+	// peerMonitorStarted reports that the peer monitor loop was launched.
+	// Stop joins ONLY a started loop: an agent whose loop never ran
+	// (constructed without Start - the unit-test helpers, or a heartbeat
+	// path that stays unset) has a done channel nobody will ever close,
+	// and waiting on it would stall every stop for the full bound. The
+	// flag is set before the goroutine launches - and again as the loop's
+	// first statement, so direct launches join too.
+	peerMonitorStarted atomic.Bool
 
 	// Failure tracking and retry configuration
 	watchdogFailureCount  int
@@ -1752,12 +1760,8 @@ func (s *SBRAgent) StartWithContext(ctx context.Context) error {
 	// Start SBR device monitoring if available
 	if s.heartbeatDevicePath != "" {
 		go s.heartbeatLoop()
+		s.peerMonitorStarted.Store(true)
 		go s.peerMonitorLoop()
-	} else {
-		// No peer monitor loop will run: close its done channel so the
-		// Stop join completes immediately instead of waiting out the
-		// shutdown bound.
-		close(s.peerMonitorDone)
 	}
 
 	// The rejoin-release loop: when the boot unit cordoned this node and no CR
@@ -1805,13 +1809,14 @@ func (s *SBRAgent) Stop() error {
 	// heartbeat device open or touch agent-owned files, and every
 	// consumer of a stopped agent - including test teardown - must find
 	// the loop genuinely gone rather than racing its last observation.
-	// The bound exists for a wedged tick; a healthy loop exits on the
-	// cancelled context within one interval. A nil channel (struct-literal
-	// construction without the constructor) skips the join.
-	if s.peerMonitorDone != nil {
+	// ONLY a started loop is joined: a never-started loop has nobody to
+	// close the done channel, and waiting would stall the stop for the
+	// full bound. A healthy loop exits on the cancelled context within
+	// one interval; the bound exists for a wedged tick.
+	if s.peerMonitorDone != nil && s.peerMonitorStarted.Load() {
 		select {
 		case <-s.peerMonitorDone:
-		case <-time.After(2 * time.Minute):
+		case <-time.After(30 * time.Second):
 			logger.Error(nil, "Peer monitor loop did not stop within the shutdown bound")
 		}
 	}
@@ -2090,6 +2095,7 @@ func (s *SBRAgent) heartbeatLoop() {
 
 // peerMonitorLoop continuously reads peer heartbeats and checks liveness
 func (s *SBRAgent) peerMonitorLoop() {
+	s.peerMonitorStarted.Store(true)
 	defer close(s.peerMonitorDone)
 	ticker := time.NewTicker(s.peerCheckInterval)
 	defer ticker.Stop()
