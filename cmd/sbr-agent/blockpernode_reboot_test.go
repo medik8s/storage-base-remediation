@@ -753,3 +753,151 @@ func TestStartBlockPerNodeRebootManagerRecoversBusyStartupAutonomous(t *testing.
 		t.Fatalf("the resumed autonomous decision invoked %d software commands; the resume runs none", reboots)
 	}
 }
+
+// The reviewer's protection gap: an exit that begins while the deferred
+// startup recovery is resuming a same-boot decision must not disarm the
+// watchdog behind it. The recovery registers as a shutdown caller for its
+// whole span: the exit's bounded caller drain holds the close decision
+// until the resume resolves, and the post-join read then sees the
+// committed flag the resume published. The recovery parked on a busy slot
+// at drain expiry carries no decision and disarms - the same safe edge as
+// every choiceless caller.
+func TestDeferredStartupRecoveryCoordinatesWithShutdown(t *testing.T) {
+	if err := initializeLogger("info"); err != nil {
+		t.Fatal(err)
+	}
+	journal := bpnJournal(t)
+
+	// A same-boot autonomous decision and its charge the recovery must find.
+	if err := journal.WriteArmingState(context.Background(), &bootunit.ArmingState{
+		Version: 1, Phase: bootunit.PhaseArmed, Source: bootunit.SourceAutonomous,
+		NodeUID: bpnTestNodeUID, ConfigUID: bpnTestConfigUID,
+		IncidentID: "incident-shutdown-race", BeforeBootID: currentHostBootID(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.WriteBudgetState(context.Background(), func(*budget.State) (*budget.State, error) {
+		charged := budget.State{SchemaVersion: budget.SchemaVersion, HistoryKnown: true}
+		charged.CurrentEpoch = &budget.Epoch{ID: "epoch-race", AutonomousCharged: true}
+		charged.Attempts = []budget.Attempt{{
+			ID: "incident-shutdown-race", EpochID: "epoch-race", Kind: budget.KindAutonomous,
+			NodeUID: string(bpnTestNodeUID), ConfigUID: bpnTestConfigUID,
+			BootID: currentHostBootID(), Counted: true,
+		}}
+		return &charged, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Busy admission for the recovery to wait on.
+	held := make(chan struct{})
+	holderDone := make(chan struct{})
+	go func() {
+		defer close(holderDone)
+		for {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+			err := journal.WriteBudgetState(ctx, func(*budget.State) (*budget.State, error) {
+				<-held
+				return nil, nil
+			})
+			cancel()
+			if !errors.Is(err, bootunit.ErrJournalBusy) {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	// Build the same trio the startup builds: manager, executor, ledger,
+	// coordinator - and run the deferred recovery directly.
+	invocation := newChosenExecution(func(reason string, started func()) {})
+	coordinator := invocation.coordinator
+	var rebootCommitted atomic.Bool
+	stopFeeds := 0
+	manager := &blockpernode.RebootManager{
+		Journal:      journal,
+		NodeUID:      bpnTestNodeUID,
+		ConfigUID:    bpnTestConfigUID,
+		BootID:       func() string { return currentHostBootID() },
+		Log:          logr.Discard(),
+		StopFeeding:  func() { stopFeeds++ },
+		OnCommitted:  func() { rebootCommitted.Store(true) },
+		Preservation: coordinator,
+		Reboot:       func(reason string) {},
+	}
+	shared := blockpernode.NewChoiceState()
+	manager.UseChoiceState(shared)
+	requestedExecutor := &blockpernode.RequestedExecutor{
+		History:    nil, // unknown history: the recovery path must tolerate it
+		BootID:     func() string { return currentHostBootID() },
+		NewEpoch:   func() (string, error) { return "local-race", nil },
+		Log:        logr.Discard(),
+		Invocation: coordinator,
+	}
+	requestedExecutor.UseChoiceState(shared)
+	ledger := budget.NewLedger(nil, nil)
+
+	recoveryDone := make(chan struct{})
+	go func() {
+		defer close(recoveryDone)
+		deferredStartupJournalRecovery(
+			journal, ledger, requestedExecutor, manager,
+			string(bpnTestNodeUID), bpnTestConfigUID,
+			context.Background(), nil, invocation, logr.Discard())
+	}()
+
+	// The recovery is parked on the busy slot AND registered as a caller.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !coordinator.RecoveryCallersRunning() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !coordinator.RecoveryCallersRunning() {
+		t.Fatal("the deferred recovery never registered as a shutdown caller")
+	}
+
+	// The exit begins mid-recovery: seal, then drain the callers (bounded).
+	coordinator.Seal()
+	drainDone := make(chan bool, 1)
+	go func() {
+		drainDone <- coordinator.ResolveRecoveryCallers(10 * time.Second)
+	}()
+	// The drain cannot complete while the recovery is parked and registered.
+	select {
+	case <-drainDone:
+		t.Fatal("the exit's caller drain passed a parked registered recovery")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// Release: the recovery adopts, resumes (the sealed latch refuses, but
+	// the resume publishes the committed flag), and resolves its caller.
+	close(held)
+	<-holderDone
+	select {
+	case <-recoveryDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the deferred recovery never finished after release")
+	}
+	if drained := <-drainDone; !drained {
+		t.Fatal("the caller drain never completed after the recovery resolved")
+	}
+
+	// The exit's post-join close decision: the committed flag the resume
+	// published (visible because the drain waited) preserves the watchdog.
+	if !blockPerNodeShutdownPreserved(&rebootCommitted, coordinator) {
+		t.Fatal("the exit disarmed the watchdog behind the resolved recovery's resumed decision")
+	}
+	if !manager.Committed() || stopFeeds != 1 {
+		t.Fatalf("committed=%v stopFeeds=%d; the recovery resumed the decision exactly once",
+			manager.Committed(), stopFeeds)
+	}
+
+	// Idempotency: a second Load (the re-run the reviewer's second point
+	// called out) must not stop feeds again or re-report.
+	if err := manager.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if stopFeeds != 1 {
+		t.Fatalf("the re-run Load stopped feeds %d times; a committed manager is settled", stopFeeds)
+	}
+}

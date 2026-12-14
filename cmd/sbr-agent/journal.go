@@ -197,8 +197,13 @@ func (s *SBRAgent) retryUnrecordedVerdict() {
 		logger.Error(err, "Failed to record the storage verdict in the journal",
 			"reason", entry.Reason, "path", s.journal.Path())
 		// The refusal is not a busy overlap: give up the retried attempt
-		// without replaying it forever, like every other journal write.
+		// without replaying it forever, like every other journal write -
+		// and advance the watermark, exactly like the direct path does:
+		// this transition conclusively claimed the evidence slot even
+		// though its write failed, so a delayed OLDER transition that
+		// arrives next can never record behind it.
 		s.unrecordedVerdict = nil
+		s.lastRecordedVerdictSeq = seq
 	}
 }
 
@@ -231,12 +236,12 @@ func (s *SBRAgent) recordVerdictEntry(entry nodestate.ConditionEntry, seq uint64
 	// comment on verdictWriteMutex); the health lock is not held here.
 	s.verdictWriteMutex.Lock()
 	defer s.verdictWriteMutex.Unlock()
-	if seq <= s.lastRecordedVerdictSeq {
-		// An older decision than the newest recorded transition: obsolete
-		// before the first write attempt. Drop it, and drop any retained
-		// verdict it would have superseded - the newer decision's evidence
-		// stands.
-		s.unrecordedVerdict = nil
+	// The incoming transition competes with BOTH durable orderings: the
+	// newest recorded sequence and the newest retained pending one. Older
+	// than either means obsolete before any write - drop it, but NEVER the
+	// pending entry it lost to: a stale transition clearing a newer
+	// retained verdict would leave the newest evidence undelivered.
+	if seq <= s.lastRecordedVerdictSeq || seq <= s.unrecordedVerdictSeq {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), journalWriteTimeout)

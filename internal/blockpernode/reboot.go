@@ -331,6 +331,14 @@ func (m *RebootManager) Load(ctx context.Context) error {
 	if m.Journal == nil {
 		return fmt.Errorf("reboot manager has no journal")
 	}
+	// A manager that already resumed (or committed) is settled: the
+	// deferred startup recovery re-runs Load after the admission slot
+	// clears, and without this guard that re-run would stop feeds a second
+	// time and re-report the resume. The startup Load and the deferred Load
+	// both go through here; only the first decides.
+	if m.committed.Load() {
+		return nil
+	}
 	if m.Now == nil {
 		m.Now = time.Now
 	}
@@ -432,6 +440,17 @@ func (m *RebootManager) Load(ctx context.Context) error {
 				"Cannot re-create the boot unit gate for the resumed reboot decision",
 				"continuation", "the decision made for this boot", "incidentID", arming.IncidentID)
 		}
+	}
+	// The resume latches the shutdown coordinator BEFORE it publishes: the
+	// deferred startup recovery re-runs this Load while an exit may already
+	// be sealing, and the monotonic preserved latch makes the resumed
+	// decision visible to the exit's close decision the same way the
+	// requested resume's claim does (F35). A sealed coordinator refuses -
+	// the F40 late-retention stance - and the committed flag the
+	// commitLatch below publishes covers every exit that reads after the
+	// caller registration resolves.
+	if m.Preservation != nil {
+		m.Preservation.MarkPreservedIfOpen()
 	}
 	m.commitLatch("resumed a reboot decision recorded in this boot", false)
 	// A resumed autonomous decision is this boot's taken decision: retain

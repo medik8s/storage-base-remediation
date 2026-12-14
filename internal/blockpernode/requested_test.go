@@ -2479,3 +2479,68 @@ func TestAutoCommitWritesItsMarkerBeforeTheChargeRuns(t *testing.T) {
 		t.Fatalf("marker = %+v, want the committed autonomous decision", *marker)
 	}
 }
+
+// The reviewer's interleaving: a shared-state commit retains its decision,
+// the shutdown seals BETWEEN the retention and the committed flag's
+// publication, and the exit's watchdog decision must still preserve - the
+// retention's MarkPreservedIfOpen latch (set inside the same critical
+// section as the retention) is what the close path reads, not the flag
+// alone.
+func TestAutoCommitRetentionSurvivesSealBeforePublication(t *testing.T) {
+	journal, err := bootunit.NewJournal(nodestatetest.TempStateDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger := budget.NewLedger(nil, nil)
+	coordinator := NewInvocationCoordinator()
+	shared := NewChoiceState()
+	reboots := 0
+	manager := &RebootManager{
+		Journal:      journal,
+		NodeUID:      testRequestedNodeUID,
+		ConfigUID:    testRequestedConfigUID,
+		BootID:       func() string { return testRequestedBoot },
+		NewIncident:  func() (string, error) { return "incident-seal-1", nil },
+		NewEpoch:     func() (string, error) { return "local-epoch-1", nil },
+		Log:          logr.Discard(),
+		Reboot:       func(reason string) { reboots++ },
+		Preservation: coordinator,
+		Ledger:       ledger,
+	}
+	manager.UseChoiceState(shared)
+
+	if err := manager.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// The LedgerChange wrapper runs AFTER the retention (the latch is set)
+	// and BEFORE the commitLatch publishes the committed flag: the exact
+	// window the reviewer named. Seal there, then run the whole exit
+	// decision - it must preserve.
+	sealedInWindow := false
+	manager.LedgerChange = func(op func()) {
+		if !sealedInWindow {
+			sealedInWindow = true
+			coordinator.Seal()
+		}
+		op()
+	}
+	if err := manager.Commit(context.Background(), "combined outage"); err != nil {
+		t.Fatalf("the commit failed: %v", err)
+	}
+	if !sealedInWindow {
+		t.Fatal("the seal never ran inside the retention-publication window")
+	}
+	// The exit's post-join decision: the preserved latch reads true even
+	// though the flag published after the seal.
+	if !coordinator.ShutdownPreserved() {
+		t.Fatal("the retention's latch did not survive the mid-commit seal")
+	}
+	if !manager.Committed() || reboots != 1 {
+		t.Fatalf("committed=%v reboots=%d; the commit must complete behind its latch",
+			manager.Committed(), reboots)
+	}
+	// And the close decision that reads only DECIDED protection preserves.
+	if !coordinator.ShutdownProtectionDecided() {
+		t.Fatal("the decided close read lost the retained decision's protection")
+	}
+}

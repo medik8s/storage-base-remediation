@@ -738,8 +738,25 @@ func deferredStartupJournalRecovery(
 	nodeUID, configUID string,
 	ctx context.Context,
 	configEvent func(eventType, reason, message string),
+	invocation *chosenExecution,
 	log logr.Logger,
 ) {
+	// The recovery registers as a shutdown caller for its WHOLE span, so an
+	// exit that begins while the recovery is resuming a same-boot decision
+	// cannot decide between its marker read and its latch: the bounded
+	// caller drain holds the close decision until the resume resolves, and
+	// the post-join read then sees the committed flag (F42/F44). A recovery
+	// still parked on WaitForAdmittedWork at drain expiry carries no
+	// decision - the same choiceless-caller disarm the exit path already
+	// implements (design 5.4).
+	if invocation != nil {
+		if !invocation.coordinator.MarkRecoveryCaller() {
+			// The exit already sealed registration: the recovery cannot
+			// prove anything the sealed close path could act on.
+			return
+		}
+		defer invocation.coordinator.ClearRecoveryCaller()
+	}
 	journal.WaitForAdmittedWork()
 	if ctx.Err() != nil {
 		// The mode is shutting down: the sealed admission refuses the
@@ -929,7 +946,7 @@ func startBlockPerNodeRebootManager(
 		// runs is a bounded, idempotent, one-shot operation.
 		go deferredStartupJournalRecovery(
 			journal, ledger, requestedExecutor, manager, nodeUID, configUID, ctx,
-			configEvent, log)
+			configEvent, invocation, log)
 	}
 	return manager, requestedExecutor, committed.Load
 }
