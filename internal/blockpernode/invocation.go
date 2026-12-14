@@ -353,6 +353,19 @@ func (c *InvocationCoordinator) Seal() {
 	c.mu.Unlock()
 }
 
+// Sealed reports whether choice registration is closed for shutdown. The
+// commit's retention consults it to distinguish a refused latch caused by
+// the seal from every other refusal: only the sealed refusal aborts the
+// commit without a retained-choice conflict.
+func (c *InvocationCoordinator) Sealed() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sealed
+}
+
 // HasPending reports whether a registered invocation has not started yet.
 // The watchdog-close decision reads it after sealing: a choice registered
 // but not yet committed keeps the watchdog armed.

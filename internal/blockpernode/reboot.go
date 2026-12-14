@@ -260,6 +260,38 @@ func (c *ChoiceState) retainAutonomous() bool {
 	return true
 }
 
+// retainAutonomousPreserved is retainAutonomous with the shutdown
+// preservation latched in the SAME nested critical section (transitions.mu
+// then coordinator.mu, the declared order): there is no instant where the
+// decision is retained but the coordinator's seal has not yet raced, and no
+// instant where the latch is refused while the retention stands. When the
+// coordinator refuses the latch - the owner's shutdown sealed registration
+// between the commit's preparation and this critical section - the
+// retention is ROLLED BACK, the preparation slot is released, and the
+// caller must abort without charging or invoking a reboot: the shutdown is
+// already past its choice registration, and a reset whose fallback the
+// sealed close path cannot see must not begin.
+func (c *ChoiceState) retainAutonomousPreserved(inv *InvocationCoordinator) bool {
+	if c == nil {
+		// No shared state: the coordinator's own locked method decides, and
+		// its refusal is not a rollback signal for the standalone decision.
+		return inv == nil || inv.MarkPreservedIfOpen()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.preparing = false
+	if len(c.requested) > 0 || c.autonomous {
+		return false
+	}
+	if inv != nil && !inv.MarkPreservedIfOpen() {
+		// The seal won: the retention rolls back entirely, leaving the
+		// process eligible for either path after the exit completes.
+		return false
+	}
+	c.autonomous = true
+	return true
+}
+
 // requestedHeld reports whether any requested choice retains the boot's
 // decision.
 func (c *ChoiceState) requestedHeld() bool {
@@ -524,27 +556,29 @@ func (m *RebootManager) Commit(ctx context.Context, reason string) error {
 			return fmt.Errorf("open the boot unit gate for the protected reset (incident %s): %w", incidentID, err)
 		}
 	}
-	// The external preparation work is done: retain the decision under
-	// the shared lock, rechecking the requested claims that may have
-	// appeared in the window (F13). A requested choice holds the boot's
+	// The external preparation work is done: retain the decision under the
+	// shared lock, rechecking the requested claims that may have appeared
+	// in the window (F13), and latch the shutdown preservation in the SAME
+	// nested critical section. A requested choice holds the boot's
 	// decision; this commit aborts without writing its marker or invoking
 	// a command, and the preparation slot is cleared by the same step.
-	if m.transitions != nil && !m.transitions.retainAutonomous() {
-		return fmt.Errorf("refusing the autonomous reset: a requested choice was retained while the commit was preparing (incident %s)", incidentID)
-	}
-	// The retention latches the shutdown coordinator IMMEDIATELY - the
-	// commit's journal tail (the arming write, the charge) still separates
-	// this point from the committed flag's publication, and a shutdown
-	// that decides inside that tail must see the retained decision and
-	// keep the watchdog as the reset's fallback. The latch runs whether or
-	// not the shared choice state exists: the commit cannot fail between
-	// here and the latch's invoke, so this point is the decision's
-	// retention either way. The sealed-registration refusal mirrors
-	// MarkPreservedIfOpen: a commit retained after the shutdown sealed
-	// gets no late latch, exactly like a late requested claim. Idempotent
-	// with the resume and standby settles below.
+	// When the coordinator refuses the latch - the owner's shutdown sealed
+	// registration while the commit was preparing - the retention rolls
+	// back and this commit aborts the same way: the reset must not begin
+	// when the exit path past the seal can no longer see its fallback
+	// watchdog, and nothing was charged, armed, or invoked.
+	var preservation *InvocationCoordinator
 	if m.Preservation != nil {
-		m.Preservation.MarkPreservedIfOpen()
+		preservation = m.Preservation
+	}
+	if !m.transitions.retainAutonomousPreserved(preservation) {
+		if m.Preservation != nil && m.Preservation.Sealed() &&
+			(m.transitions == nil || (!m.transitions.requestedHeld() && !m.transitions.autonomousHeld())) {
+			// The shared-state roll-back already released the slot; the
+			// standalone shape (no transitions) retained nothing either.
+			return fmt.Errorf("refusing the autonomous reset: the shutdown sealed registration while the commit was preparing (incident %s)", incidentID)
+		}
+		return fmt.Errorf("refusing the autonomous reset: a requested choice was retained while the commit was preparing (incident %s)", incidentID)
 	}
 	// The arming marker goes to the journal BEFORE the budget charge:
 	// charging through the ledger-change wrapper asynchronously kicks the

@@ -136,8 +136,9 @@ func (s *SBRAgent) recordHeartbeatWrite(latency time.Duration, writeErr error) {
 	s.journalIOMutex.Unlock()
 }
 
-// recordStorageVerdict writes the agent's storage verdict into the journal
-// as a condition entry, on transitions only (setSBRHealthy gates the calls).
+// recordVerdictTransition writes the agent's storage verdict into the journal
+// as a condition entry, on transitions only (setSBRHealthy gates the calls,
+// and supplies the decision-time sequence).
 // This is the evidence the boot unit's arming tier consults after an unclean
 // shutdown: the published verdict — the state that drives the
 // SBRStorageUnhealthy Node condition — rather than the raw outcome of the
@@ -153,14 +154,15 @@ func (s *SBRAgent) recordHeartbeatWrite(latency time.Duration, writeErr error) {
 // a healthy-to-unhealthy transition cannot vanish for a whole boot because
 // the journal happened to be busy at the exact transition instant. Genuine
 // I/O failures stay logged-only, exactly as before: they replay nothing.
-func (s *SBRAgent) recordStorageVerdict(healthy bool) {
-	s.recordVerdictEntry(s.verdictEntry(healthy))
+func (s *SBRAgent) recordVerdictTransition(healthy bool, seq uint64) {
+	s.recordVerdictEntry(s.verdictEntry(healthy), seq)
 }
 
 // retryUnrecordedVerdict retries the retained unrecorded verdict, if any, on
 // the observation cadence: the retained entry is the latest verdict whose
 // recording the journal refused while admission was busy. An obsolete
-// transition is never replayed - a later, different verdict replaces it.
+// transition is never replayed - a later, different verdict replaces it, and
+// the sequence check drops any retry a newer decision already superseded.
 func (s *SBRAgent) retryUnrecordedVerdict() {
 	if s.journal == nil {
 		return
@@ -173,12 +175,20 @@ func (s *SBRAgent) retryUnrecordedVerdict() {
 		return
 	}
 	entry := *s.unrecordedVerdict
+	seq := s.unrecordedVerdictSeq
+	if seq <= s.lastRecordedVerdictSeq {
+		// A newer transition recorded while this one waited: the retained
+		// entry is obsolete and settles without ever reaching the disk.
+		s.unrecordedVerdict = nil
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), journalWriteTimeout)
 	defer cancel()
 	err := s.journal.RecordCondition(ctx, entry)
 	switch {
 	case err == nil:
 		s.unrecordedVerdict = nil
+		s.lastRecordedVerdictSeq = seq
 	case errors.Is(err, bootunit.ErrJournalBusy),
 		errors.Is(err, bootunit.ErrJournalWaitExpired):
 		// The slot is still busy: retry on the next observation. A tighter
@@ -207,7 +217,13 @@ func (s *SBRAgent) verdictEntry(healthy bool) nodestate.ConditionEntry {
 
 // recordVerdictEntry writes one verdict transition under the verdict lock and
 // retains it as the unrecorded verdict when only a busy admission refused it.
-func (s *SBRAgent) recordVerdictEntry(entry nodestate.ConditionEntry) {
+// The sequence decides ordering: a transition whose sequence is not newer
+// than the newest recorded one is dropped - a concurrent newer decision
+// already owns the durable evidence - and a successful recording publishes
+// its sequence for exactly that comparison. Concurrent transitions can
+// therefore interleave their health and verdict locks freely: the disk can
+// lag, but it can never regress.
+func (s *SBRAgent) recordVerdictEntry(entry nodestate.ConditionEntry, seq uint64) {
 	if s.journal == nil {
 		return
 	}
@@ -215,18 +231,28 @@ func (s *SBRAgent) recordVerdictEntry(entry nodestate.ConditionEntry) {
 	// comment on verdictWriteMutex); the health lock is not held here.
 	s.verdictWriteMutex.Lock()
 	defer s.verdictWriteMutex.Unlock()
+	if seq <= s.lastRecordedVerdictSeq {
+		// An older decision than the newest recorded transition: obsolete
+		// before the first write attempt. Drop it, and drop any retained
+		// verdict it would have superseded - the newer decision's evidence
+		// stands.
+		s.unrecordedVerdict = nil
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), journalWriteTimeout)
 	defer cancel()
 	switch err := s.journal.RecordCondition(ctx, entry); {
 	case err == nil:
 		// This later verdict supersedes any older unrecorded one.
 		s.unrecordedVerdict = nil
+		s.lastRecordedVerdictSeq = seq
 	case errors.Is(err, bootunit.ErrJournalBusy),
 		errors.Is(err, bootunit.ErrJournalWaitExpired):
 		logger.Error(err, "The journal was busy recording the storage verdict; the verdict is retained and retried",
 			"reason", entry.Reason, "path", s.journal.Path())
 		stored := entry
 		s.unrecordedVerdict = &stored
+		s.unrecordedVerdictSeq = seq
 	default:
 		logger.Error(err, "Failed to record the storage verdict in the journal",
 			"reason", entry.Reason, "path", s.journal.Path())
@@ -235,7 +261,11 @@ func (s *SBRAgent) recordVerdictEntry(entry nodestate.ConditionEntry) {
 		// it supersedes: leaving the obsolete entry behind would let the
 		// cadence retry later write a stale verdict AFTER the newer one,
 		// leaving the disk with evidence the live state already replaced.
+		// The recorded-sequence watermark still advances: the newer
+		// decision conclusively claimed the evidence slot, even though its
+		// write failed.
 		s.unrecordedVerdict = nil
+		s.lastRecordedVerdictSeq = seq
 	}
 }
 

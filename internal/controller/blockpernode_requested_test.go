@@ -1415,13 +1415,12 @@ func TestBeforeBootIDWriterRetriesAfterSpentFailures(t *testing.T) {
 	if spent := env.reconciler.requestedWriter.attemptCount(string(request.UID), requestedSpecBootID); spent != 3 {
 		t.Fatalf("spent %d patch attempts; the retry must keep spending them until the budget runs out", spent)
 	}
-	// The terminal result on a failing writer is the bounded writer's own
-	// settlement (failed or unconfirmed both stand); the semantic contract
-	// under test is that the read blip between patches ONE and TWO spent
-	// nothing on reads and never abandoned the remaining budget.
+	// A fully spent budget settles on its last result: the exception's
+	// terminal classification is failed or unconfirmed - both stand, and
+	// the exhaustion report fired exactly once above.
 	if result != blockpernode.BootIDWriteFailed &&
 		result != blockpernode.BootIDWriteUnconfirmed {
-		t.Fatalf("result=%v; the failing writer ends on its spent budget", result)
+		t.Fatalf("result=%v; the fully spent budget must settle past retryable", result)
 	}
 	if exhaustions := recorder.exhausted(); len(exhaustions) != 1 {
 		t.Fatalf("exhaustion reports = %d, want exactly one", len(exhaustions))
@@ -1478,5 +1477,80 @@ func TestBeforeBootIDWriterGatesOnTargetChanges(t *testing.T) {
 	}
 	if spent := env.reconciler.requestedWriter.attemptCount(string(stale.UID), requestedSpecBootID); spent != 0 {
 		t.Fatalf("a retargeted request consumed %d patch attempts", spent)
+	}
+}
+
+// The design's three-write exception opens only when the whole budget was
+// SPENT on patches. A single spent-but-failed PATCH whose read retries
+// then exhaust stays retryable with its two remaining patches: the
+// executor holds the request instead of proceeding on a partially spent
+// recording.
+func TestBeforeBootIDWriterPartialBudgetStaysRetryable(t *testing.T) {
+	// The fixture builder asserts through the global Gomega handler, so a
+	// plain test registers the fail handler first.
+	RegisterFailHandler(Fail)
+	env := requestedSpecState()
+	recorder := &requestEventRecorder{}
+	env.reconciler.Recorder = recorder
+	env.reconciler.requestedWriter = &beforeBootIDWriter{
+		apiReader: env.client,
+		status:    failingStatusWriter{},
+		wait:      func(time.Duration) {},
+	}
+	request := &medik8sv1alpha1.StorageBasedRemediation{}
+	if err := env.client.Get(context.Background(), client.ObjectKeyFromObject(env.remediation), request); err != nil {
+		t.Fatal(err)
+	}
+	round := 0
+	permitted := func(context.Context) (blockpernode.RequestedLiveFacts, error) {
+		round++
+		if round > 1 {
+			// The revalidation reads keep failing transiently after the
+			// one spent patch until their allowance is exhausted.
+			return blockpernode.RequestedLiveFacts{}, errors.New("the live checks could not run")
+		}
+		return blockpernode.RequestedLiveFacts{
+			CRUID: string(request.UID), NodeUID: string(requestedSpecNodeUID), ConfigUID: string(requestedSpecConfigUID),
+			BeforeBootID: "", Permitted: true,
+		}, nil
+	}
+	result := env.reconciler.requestedWriter.write(context.Background(), request,
+		env.reconciler.requestedStatusReporter(request),
+		requestedSpecBootID, requestedSpecBootID, permitted)
+	if spent := env.reconciler.requestedWriter.attemptCount(string(request.UID), requestedSpecBootID); spent != 1 {
+		t.Fatalf("spent %d patch attempts; want exactly the one spent patch", spent)
+	}
+	if result != blockpernode.BootIDWriteRetry {
+		t.Fatalf("result=%v; a partially spent budget must stay retryable", result)
+	}
+	if exhaustions := recorder.exhausted(); len(exhaustions) != 0 {
+		t.Fatalf("a partially spent budget reported exhaustion: %v", exhaustions)
+	}
+
+	// The next reconciliation continues on the same shared budget: with a
+	// working status writer it spends the two remaining patches and
+	// confirms through the real conditional write.
+	env.reconciler.requestedWriter.status = env.client.Status()
+	okPermitted := func(context.Context) (blockpernode.RequestedLiveFacts, error) {
+		return blockpernode.RequestedLiveFacts{
+			CRUID: string(request.UID), NodeUID: string(requestedSpecNodeUID), ConfigUID: string(requestedSpecConfigUID),
+			BeforeBootID: "", Permitted: true,
+		}, nil
+	}
+	result = env.reconciler.requestedWriter.write(context.Background(), request,
+		env.reconciler.requestedStatusReporter(request),
+		requestedSpecBootID, requestedSpecBootID, okPermitted)
+	if result != blockpernode.BootIDWriteConfirmed {
+		t.Fatalf("retry result=%v; want the confirmed recording on the remaining budget", result)
+	}
+	if spent := env.reconciler.requestedWriter.attemptCount(string(request.UID), requestedSpecBootID); spent > beforeBootIDWriteAttempts {
+		t.Fatalf("spent %d patch attempts; the shared budget must cap the total at three", spent)
+	}
+	live := &medik8sv1alpha1.StorageBasedRemediation{}
+	if err := env.client.Get(context.Background(), client.ObjectKeyFromObject(env.remediation), live); err != nil {
+		t.Fatal(err)
+	}
+	if live.Status.BeforeBootID != requestedSpecBootID {
+		t.Fatalf("recorded boot ID = %q, want the intended value", live.Status.BeforeBootID)
 	}
 }

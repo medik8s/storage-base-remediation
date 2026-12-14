@@ -388,18 +388,20 @@ func (w *beforeBootIDWriter) write(
 				return blockpernode.BootIDWriteRetry
 			}
 			if readRetries < beforeBootIDReadRetries {
-				// A transient read failure with a spent budget retries
-				// its preparation without abandoning the remaining
-				// patches: the budget is the exception's measure, and
-				// this blip did not spend any of it.
+				// A transient read failure retries its preparation
+				// without abandoning the remaining patches: the budget
+				// is the exception's measure, and this blip did not
+				// spend any of it.
 				readRetries++
 				w.wait(beforeBootIDRetryDelay)
 				continue
 			}
-			// The read retries are exhausted: the earlier verified
-			// request stands behind the spent budget (spec RR-05).
-			w.reportExhausted(remediation, report, last)
-			return last
+			// The read retries are exhausted. The exception's measure is
+			// the SPENT patch count (spec RR-05): only a fully spent
+			// budget lets the previously verified request proceed past a
+			// failed recording; a partially spent one stays retryable
+			// for a later reconciliation with its remaining budget.
+			return w.exhaustionOrRetry(remediation, report, last, bootID, &attempted)
 		}
 		if !facts.Permitted {
 			// A known failed gate stops recording and the choice.
@@ -417,9 +419,9 @@ func (w *beforeBootIDWriter) write(
 		}
 		if passes >= beforeBootIDWriteAttempts {
 			// The patch route is exhausted without spending the whole
-			// budget (its own reads kept failing): a zero-patch recording
-			// stays retryable through the tail, a partially spent one
-			// settles on its spent budget.
+			// budget (its own reads kept failing): the same spent-count
+			// rule governs - a zero or partially spent budget stays
+			// retryable, only a fully spent one settles.
 			break
 		}
 		passes++
@@ -444,11 +446,32 @@ func (w *beforeBootIDWriter) write(
 			w.wait(beforeBootIDRetryDelay)
 		}
 	}
-	if !attempted {
-		// Every pass failed before any patch was sent - updateOnce's own
-		// reads included. The whole update budget remains untouched, so
-		// the recording stays retryable exactly like a preparation-read
-		// failure.
+	// The loop left without a confirming write: the SPENT patch count
+	// decides (spec RR-05). A fully spent budget settles on its last
+	// result with the exhaustion report; any smaller spend - including
+	// zero - stays retryable for a later reconciliation.
+	return w.exhaustionOrRetry(remediation, report, last, bootID, &attempted)
+}
+
+// exhaustionOrRetry classifies a non-confirming recording exit by the spent
+// patch budget: exactly three spent patches open the design's three-write
+// exception (the earlier verified request proceeds, reported as exhausted),
+// while any smaller spend returns BootIDWriteRetry so a later reconciliation
+// retries the recording with the budget that remains. The attempted flag
+// updates to the writer's own budget count, so an updateOnce whose bounded
+// reads failed without spending anything can never open the exception.
+func (w *beforeBootIDWriter) exhaustionOrRetry(
+	remediation *medik8sv1alpha1.StorageBasedRemediation,
+	report func(eventType, reason, message string),
+	last blockpernode.BootIDWriteResult,
+	bootID string,
+	attempted *bool,
+) blockpernode.BootIDWriteResult {
+	spent := w.attemptCount(string(remediation.UID), bootID)
+	if spent > 0 {
+		*attempted = true
+	}
+	if spent < beforeBootIDWriteAttempts {
 		return blockpernode.BootIDWriteRetry
 	}
 	w.reportExhausted(remediation, report, last)

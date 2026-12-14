@@ -683,7 +683,22 @@ type SBRAgent struct {
 	// so an obsolete transition is never replayed. Guarded by
 	// verdictWriteMutex; nil means every verdict the disk accepted - or
 	// conclusively failed to accept - is settled.
-	unrecordedVerdict *nodestate.ConditionEntry
+	unrecordedVerdict    *nodestate.ConditionEntry
+	unrecordedVerdictSeq uint64
+
+	// verdictSeq is the monotonic sequence of the newest DECIDED verdict
+	// transition, assigned under sbrHealthyMutex at decision time. The
+	// recording path enforces it under verdictWriteMutex, so concurrent
+	// transitions can interleave their locks freely without the disk ever
+	// seeing an older transition land after a newer one.
+	verdictSeq uint64
+
+	// lastRecordedVerdictSeq is the sequence of the newest verdict
+	// transition that a recording attempt actually RECORDED, guarded by
+	// verdictWriteMutex. A transition whose sequence is older is dropped
+	// at the recording boundary: a newer decision already holds the
+	// evidence slot.
+	lastRecordedVerdictSeq uint64
 
 	// budgetLedger is the reset-budget authority (design §5.6): it refuses
 	// a second autonomous reboot attempt in the same outage and clears the
@@ -1305,13 +1320,28 @@ func (s *SBRAgent) initializeNodeManagers(clusterName string, fileLockingEnabled
 // unit's arming tiers read it after an unclean shutdown: the published
 // verdict is the evidence that storage was actually unhealthy, not the
 // outcome of the last single write.
+//
+// Every decided transition carries a monotonic sequence number, captured
+// under the health lock and enforced under the verdict lock at recording
+// time: the recording can be slow or deferred, but the DISK can only ever
+// hold the newest decided transition. Without it, two concurrent
+// observers - the peer monitor deciding unhealthy, the device heartbeat
+// deciding healthy - could interleave their locks in opposite orders and
+// leave an obsolete verdict as the last durable evidence (the exact
+// ordering the verdictWriteMutex comment claims; the sequence makes the
+// claim true).
 func (s *SBRAgent) setSBRHealthy(healthy bool) {
 	s.sbrHealthyMutex.Lock()
 	changed := s.sbrHealthy != healthy
 	s.sbrHealthy = healthy
+	var seq uint64
+	if changed {
+		s.verdictSeq++
+		seq = s.verdictSeq
+	}
 	s.sbrHealthyMutex.Unlock()
 	if changed {
-		s.recordStorageVerdict(healthy)
+		s.recordVerdictTransition(healthy, seq)
 		return
 	}
 	// No transition, but an unrecorded verdict may still be waiting for a

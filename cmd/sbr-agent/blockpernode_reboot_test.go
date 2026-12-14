@@ -520,8 +520,10 @@ func TestStartBlockPerNodeRebootManagerRecoversBusyStartupJournal(t *testing.T) 
 	journal := bpnJournal(t)
 
 	// Durable history the busy startup windows must eventually find: a
-	// counted autonomous charge and a retained requested record for the
-	// CURRENT boot.
+	// counted autonomous charge, an AUTONOMOUS same-boot arming marker
+	// (the decision a previous process of this boot chose - exactly what
+	// the deferred recovery must resume), and a retained requested record
+	// for the CURRENT boot.
 	if err := journal.WriteBudgetState(context.Background(), func(*budget.State) (*budget.State, error) {
 		charged := budget.State{SchemaVersion: budget.SchemaVersion, HistoryKnown: true}
 		charged.CurrentEpoch = &budget.Epoch{ID: "epoch-startup", AutonomousCharged: true}
@@ -585,11 +587,18 @@ func TestStartBlockPerNodeRebootManagerRecoversBusyStartupJournal(t *testing.T) 
 	defer func() { journalStartupAdmissionWait = oldWait }()
 
 	var rebootCommitted atomic.Bool
+	var stopFeedMu sync.Mutex
+	stopFeedCount := 0
+	stopFeed := func() {
+		stopFeedMu.Lock()
+		stopFeedCount++
+		stopFeedMu.Unlock()
+	}
 	var events []string
 	var eventsMu sync.Mutex
 	manager, requestedExecutor, _ := startBlockPerNodeRebootManager(
 		context.Background(), journal, c, bpnTestNodeName, "cfg", "ns",
-		false, RebootMethodSystemctlReboot, func() {},
+		false, RebootMethodSystemctlReboot, stopFeed,
 		&rebootCommitted,
 		func(eventType, reason, message string) {
 			eventsMu.Lock()
@@ -617,7 +626,8 @@ func TestStartBlockPerNodeRebootManagerRecoversBusyStartupJournal(t *testing.T) 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) &&
 		(!requestedExecutor.OwnsChoiceOfBoot("cr-startup", currentHostBootID()) ||
-			manager.Ledger.HistoryUnknown()) {
+			manager.Ledger.HistoryUnknown() ||
+			!manager.Committed()) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if manager.Ledger.HistoryUnknown() {
@@ -628,5 +638,118 @@ func TestStartBlockPerNodeRebootManagerRecoversBusyStartupJournal(t *testing.T) 
 	}
 	if !requestedExecutor.OwnsChoiceOfBoot("cr-startup", currentHostBootID()) {
 		t.Fatal("the deferred recovery never resumed the strict same-boot requested choice")
+	}
+	// The requested decision owns the active marker in this scenario: the
+	// autonomous loose-match resume correctly refuses to resume a
+	// requested-source marker, because the strict retained-record path
+	// already recovered the boot's actual current decision above.
+	if manager.Committed() {
+		t.Fatal("the autonomous loose-match resume adopted a requested-source marker")
+	}
+}
+
+// The reviewer's scenario: an AUTONOMOUS same-boot decision (the reset a
+// previous process of this boot chose) is invisible to the busy startup
+// windows. The deferred recovery must resume it after the slot clears:
+// feeds withhold exactly once, the committed flag latches, and NO software
+// command runs - the recovery resumes the decision, it never re-executes.
+func TestStartBlockPerNodeRebootManagerRecoversBusyStartupAutonomous(t *testing.T) {
+	if err := initializeLogger("info"); err != nil {
+		t.Fatal(err)
+	}
+	scheme := bpnRebootScheme(t)
+	config := bpnTestConfig("ns")
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: bpnTestNodeName, UID: bpnTestNodeUID}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(config, node).Build()
+	journal := bpnJournal(t)
+
+	if err := journal.WriteBudgetState(context.Background(), func(*budget.State) (*budget.State, error) {
+		charged := budget.State{SchemaVersion: budget.SchemaVersion, HistoryKnown: true}
+		charged.CurrentEpoch = &budget.Epoch{ID: "epoch-startup", AutonomousCharged: true}
+		charged.Attempts = []budget.Attempt{{
+			ID: "incident-startup", EpochID: "epoch-startup", Kind: budget.KindAutonomous,
+			NodeUID: string(bpnTestNodeUID), ConfigUID: bpnTestConfigUID,
+			BootID: currentHostBootID(), Counted: true,
+		}}
+		return &charged, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.WriteArmingState(context.Background(), &bootunit.ArmingState{
+		Version: 1, Phase: bootunit.PhaseArmed, Source: bootunit.SourceAutonomous,
+		NodeUID: bpnTestNodeUID, ConfigUID: bpnTestConfigUID,
+		IncidentID: "incident-startup", BeforeBootID: currentHostBootID(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	held := make(chan struct{})
+	holderDone := make(chan struct{})
+	go func() {
+		defer close(holderDone)
+		for {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+			err := journal.WriteBudgetState(ctx, func(*budget.State) (*budget.State, error) {
+				<-held
+				return nil, nil
+			})
+			cancel()
+			if !errors.Is(err, bootunit.ErrJournalBusy) {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	oldWait := journalStartupAdmissionWait
+	journalStartupAdmissionWait = 100 * time.Millisecond
+	defer func() { journalStartupAdmissionWait = oldWait }()
+
+	var rebootCommitted atomic.Bool
+	stopFeedMu := sync.Mutex{}
+	stopFeedCount := 0
+	reboots := 0
+	manager, _, _ := startBlockPerNodeRebootManager(
+		context.Background(), journal, c, bpnTestNodeName, "cfg", "ns",
+		false, RebootMethodSystemctlReboot, func() {
+			stopFeedMu.Lock()
+			stopFeedCount++
+			stopFeedMu.Unlock()
+		},
+		&rebootCommitted,
+		nil,
+		&chosenExecution{invoke: func(reason string, started func()) { reboots++ }},
+		logger)
+	if manager == nil {
+		t.Fatal("a journal must produce a reboot manager")
+	}
+	if manager.Committed() {
+		t.Fatal("the busy startup must not resume the decision before the slot clears")
+	}
+	if !manager.Ledger.HistoryUnknown() {
+		t.Fatal("the busy startup must run on unknown history until the slot clears")
+	}
+
+	close(held)
+	<-holderDone
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && !manager.Committed() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !manager.Committed() || !rebootCommitted.Load() {
+		t.Fatal("the deferred recovery never resumed the autonomous same-boot decision")
+	}
+	if manager.Ledger.HistoryUnknown() {
+		t.Fatal("the deferred recovery never adopted the durable autonomous charge")
+	}
+	if manager.Ledger.PermitsAutonomous() {
+		t.Fatal("the adopted autonomous charge must block further autonomous attempts")
+	}
+	if stopFeedCount != 1 {
+		t.Fatalf("the resumed autonomous decision stopped feeds %d times", stopFeedCount)
+	}
+	if reboots != 0 {
+		t.Fatalf("the resumed autonomous decision invoked %d software commands; the resume runs none", reboots)
 	}
 }

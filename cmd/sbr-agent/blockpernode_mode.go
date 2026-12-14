@@ -722,21 +722,22 @@ var journalStartupAdmissionWait = 5 * time.Second
 // unfinished admitted operation that refused them returns. It adopts the
 // durable budget into the unknown-history ledger (never downgrading a
 // ledger that charged in the meantime), re-runs the strict requested
-// same-boot resume (idempotent, zero software callbacks), and reports a
-// same-boot AUTONOMOUS marker it discovers: that resume belongs to the
-// already-started decision loop's manager and cannot be replayed here, so
-// the report makes the narrow late-discovery visible while the adopted
-// budget prevents the repeat autonomous attempt its charge would have
-// blocked. Every journal call it makes is bounded and refuses cleanly
-// against a sealed admissions.
+// same-boot resume (idempotent, zero software callbacks), and re-runs the
+// manager's own resume for a same-boot AUTONOMOUS decision through
+// manager.Load: the design's restart recovery (§5.7 "Recover after
+// restart") resumes a same-boot decision on either source, with feeds
+// withheld, the committed flag latched, the strict Node identity and boot
+// ID checks intact, and ZERO software callbacks (Load's resume path passes
+// triggerReboot=false). Every journal call it makes is bounded and refuses
+// cleanly against a sealed admission.
 func deferredStartupJournalRecovery(
 	journal *bootunit.Journal,
 	ledger *budget.Ledger,
 	executor *blockpernode.RequestedExecutor,
+	manager *blockpernode.RebootManager,
 	nodeUID, configUID string,
 	ctx context.Context,
 	configEvent func(eventType, reason, message string),
-	wdCancel context.CancelFunc,
 	log logr.Logger,
 ) {
 	journal.WaitForAdmittedWork()
@@ -756,25 +757,22 @@ func deferredStartupJournalRecovery(
 	resumeCtx, cancelResume := context.WithTimeout(ctx, journalStartupTimeout)
 	defer cancelResume()
 	executor.ResumeJournalChoice(resumeCtx, nodeUID, configUID)
-	if arming, err := journal.ReadArmingState(readCtx); err != nil {
-		log.Error(err, "The startup journal marker read failed again after admission cleared")
-	} else if arming != nil && arming.Source == bootunit.SourceAutonomous &&
-		arming.BeforeBootID == currentHostBootID() {
-		// The discovered autonomous same-boot decision was made by a
-		// previous process in this boot: the running manager built its
-		// one-shot reads while the journal was still unavailable, so this
-		// late discovery cannot withhold its feeds retroactively. The
-		// adopted budget keeps the attempt counted; the marker's
-		// consequences resolve at the next boot.
-		log.Error(nil, "Discovered an autonomous reboot decision recorded in this boot after the startup windows passed",
-			"incidentID", arming.IncidentID)
-		if configEvent != nil {
-			configEvent(corev1.EventTypeWarning, EventReasonRebootDecisionResumed,
-				"A reboot decision recorded in this boot (incident "+arming.IncidentID+
-					") was discovered after the startup journal reads passed; the reset budget counts it from here")
+	if manager != nil {
+		// The manager's Load is idempotent for a same-boot decision: with
+		// the marker now readable, its resume path re-checks the strict
+		// Node identity and boot ID, withholds feeds, latches the
+		// committed flag, reports through OnResumed, and invokes NO
+		// software command. A manager that already resumed (or committed)
+		// short-circuits inside Load.
+		loadCtx, cancelLoad := context.WithTimeout(ctx, journalStartupTimeout)
+		if err := manager.Load(loadCtx); err != nil {
+			log.Error(err, "The deferred autonomous recovery could not reload the reboot journal")
+		}
+		cancelLoad()
+		if manager.Committed() {
+			log.Info("Recovered an autonomous reboot decision recorded in this boot through the deferred startup recovery")
 		}
 	}
-	_ = wdCancel
 }
 
 func startBlockPerNodeRebootManager(
@@ -796,9 +794,10 @@ func startBlockPerNodeRebootManager(
 	committed := rebootCommitted
 
 	var recovered *budget.State
+	startupReadFailed := false
 	if journal != nil {
 		// Give an unfinished admitted operation (typically this
-		// process's own still-running state-root initialization) a
+		// process's own state-root initialization) a
 		// bounded chance to finish before the one-shot startup reads
 		// would be refused busy exactly once.
 		journal.WaitForAdmittedWorkBounded(journalStartupAdmissionWait)
@@ -809,14 +808,20 @@ func startBlockPerNodeRebootManager(
 			log.Error(err, "Cannot read the reset-budget ledger; running with unknown history")
 		}
 		recovered = state
+		// The deferred recovery exists ONLY for the refused read: a
+		// journal that legitimately holds no budget entry (a first boot,
+		// no attempts yet) reports (nil, nil), and re-running the
+		// recovery reads there would replay resumes the startup already
+		// completed.
+		startupReadFailed = err != nil
 	}
-	// startupUnknown marks the journal-backed startup that could not read
-	// the durable budget: a still-unfinished admitted operation (typically
-	// this process's own state-root initialization) held the journal's
-	// single admission slot past the bounded wait. The ledger and the
-	// one-shot reads run on unknown history for now, and the deferred
-	// recovery below retries exactly once when the slot clears.
-	startupUnknown := journal != nil && recovered == nil
+	// startupUnknown marks the journal-backed startup whose budget read was
+	// refused: a still-unfinished admitted operation (typically this
+	// process's own state-root initialization) held the journal's single
+	// admission slot past the bounded wait. The ledger and the one-shot
+	// reads run on unknown history for now, and the deferred recovery below
+	// retries exactly once when the slot clears.
+	startupUnknown := journal != nil && startupReadFailed
 	nodeUID, configUID := blockPerNodeIdentity(ctx, c, nodeName, configName, namespace, log)
 	// One memory-only ledger for both paths: the selected nil persistence
 	// callback keeps the ledger free of synchronous I/O, and the
@@ -841,18 +846,6 @@ func startBlockPerNodeRebootManager(
 		resumeCtx, cancel := context.WithTimeout(ctx, journalStartupTimeout)
 		requestedExecutor.ResumeJournalChoice(resumeCtx, nodeUID, configUID)
 		cancel()
-		if startupUnknown {
-			// The budget read was refused while admission was busy: retry
-			// the durable-history reads exactly once after the slot clears,
-			// so a budget and a same-boot requested choice the startup
-			// windows missed reach the decision paths after all. The wait
-			// is unbounded by design - a parked goroutine holds no host
-			// lock and threatens no watchdog - and every retry it runs is
-			// a bounded, idempotent, one-shot operation.
-			go deferredStartupJournalRecovery(
-				journal, ledger, requestedExecutor, nodeUID, configUID, ctx,
-				configEvent, wdCancel, log)
-		}
 	}
 
 	if journal == nil {
@@ -925,6 +918,18 @@ func startBlockPerNodeRebootManager(
 	}
 	if manager.Committed() {
 		committed.Store(true)
+	}
+	if startupUnknown {
+		// The budget read was refused while admission was busy: retry the
+		// durable-history reads exactly once after the slot clears, so a
+		// budget, a same-boot requested choice, AND a same-boot autonomous
+		// decision the startup windows missed reach the decision paths
+		// after all. The wait is unbounded by design - a parked goroutine
+		// holds no host lock and threatens no watchdog - and every retry it
+		// runs is a bounded, idempotent, one-shot operation.
+		go deferredStartupJournalRecovery(
+			journal, ledger, requestedExecutor, manager, nodeUID, configUID, ctx,
+			configEvent, log)
 	}
 	return manager, requestedExecutor, committed.Load
 }

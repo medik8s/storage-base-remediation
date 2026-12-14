@@ -2379,8 +2379,9 @@ func TestAutoCommitLatchesPreservationAtRetention(t *testing.T) {
 	}
 }
 
-// A sealed coordinator refuses the autonomous retention latch: a shutdown
-// that already sealed choice registration keeps its decision, exactly as it
+// A sealed coordinator refuses the autonomous retention latch AND the
+// commit built on it: the retention rolls back, nothing charges, arms, or
+// invokes, and the sealed shutdown keeps its decision - exactly as it
 // would refuse a late requested claim.
 func TestAutoCommitLatchRefusesAfterSeal(t *testing.T) {
 	journal, err := bootunit.NewJournal(nodestatetest.TempStateDir(t))
@@ -2389,6 +2390,8 @@ func TestAutoCommitLatchRefusesAfterSeal(t *testing.T) {
 	}
 	coordinator := NewInvocationCoordinator()
 	coordinator.Seal()
+	reboots := 0
+	stopFeeds := 0
 	manager := &RebootManager{
 		Journal:      journal,
 		NodeUID:      testRequestedNodeUID,
@@ -2397,14 +2400,33 @@ func TestAutoCommitLatchRefusesAfterSeal(t *testing.T) {
 		NewIncident:  func() (string, error) { return "incident-latch-2", nil },
 		NewEpoch:     func() (string, error) { return "local-epoch-2", nil },
 		Log:          logr.Discard(),
-		Reboot:       func(reason string) {},
+		Reboot:       func(reason string) { reboots++ },
+		StopFeeding:  func() { stopFeeds++ },
 		Preservation: coordinator,
 	}
-	if err := manager.Commit(context.Background(), "combined outage"); err != nil {
-		t.Fatal(err)
+	if err := manager.Commit(context.Background(), "combined outage"); err == nil {
+		t.Fatal("a commit the sealed shutdown refused must abort with an error")
+	}
+	if manager.Committed() || reboots != 0 || stopFeeds != 0 {
+		t.Fatalf("the refused commit acted: committed=%v reboots=%d stopFeeds=%d",
+			manager.Committed(), reboots, stopFeeds)
 	}
 	if coordinator.ShutdownPreserved() {
 		t.Fatal("a sealed shutdown received a late autonomous preservation latch")
+	}
+	if marker, merr := journal.ReadArmingState(context.Background()); merr == nil && marker != nil {
+		t.Fatalf("the refused commit wrote its arming marker: %+v", *marker)
+	}
+	// The same refusal holds with the shared choice state attached: the
+	// retention rolls back and the state stays free for either path after
+	// the exit completes.
+	shared := NewChoiceState()
+	manager.UseChoiceState(shared)
+	if err := manager.Commit(context.Background(), "combined outage"); err == nil {
+		t.Fatal("the shared-state commit the sealed shutdown refused must abort")
+	}
+	if shared.autonomousHeld() {
+		t.Fatal("the refused commit left its retention in the shared state")
 	}
 }
 

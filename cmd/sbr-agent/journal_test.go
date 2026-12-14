@@ -629,6 +629,7 @@ func TestSupersededPendingVerdictDoesNotSurviveAConclusiveFailure(t *testing.T) 
 	// A retained pending transition from an earlier busy refusal.
 	unhealthy := agent.verdictEntry(false)
 	agent.unrecordedVerdict = &unhealthy
+	agent.unrecordedVerdictSeq = 1
 
 	// Corrupt the journal: every category fails closed, and the failure is
 	// conclusive - not an admission-busy refusal.
@@ -638,7 +639,7 @@ func TestSupersededPendingVerdictDoesNotSurviveAConclusiveFailure(t *testing.T) 
 
 	// A newer, DIFFERENT transition whose recording fails conclusively.
 	healthy := agent.verdictEntry(true)
-	agent.recordVerdictEntry(healthy)
+	agent.recordVerdictEntry(healthy, 2)
 
 	agent.verdictWriteMutex.Lock()
 	pending := agent.unrecordedVerdict
@@ -654,5 +655,61 @@ func TestSupersededPendingVerdictDoesNotSurviveAConclusiveFailure(t *testing.T) 
 	agent.verdictWriteMutex.Unlock()
 	if still != nil {
 		t.Fatalf("the retry resurrected a settled verdict: %+v", *still)
+	}
+}
+
+// Concurrent transitions can interleave their health and verdict locks
+// freely: the decision-time sequence guarantees the DISK never regresses.
+// The reviewer's exact interleave: the peer monitor decides unhealthy
+// (transition 1) and pauses BEFORE recording it; a concurrent heartbeat
+// decides and records healthy (transition 2); the paused peer then resumes
+// and would have written the obsolete unhealthy verdict LAST on the old
+// lock-serialized scheme. The sequence check drops it at the recording
+// boundary, and the cadence never replays it.
+func TestConcurrentVerdictTransitionsNeverRegressOnDisk(t *testing.T) {
+	if err := initializeLogger("info"); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := bootunit.NewJournal(nodestatetest.TempStateDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent := &SBRAgent{journal: journal}
+
+	// The paused older transition resumes after the newer one recorded.
+	agent.recordVerdictEntry(agent.verdictEntry(true), 2)
+	agent.recordVerdictEntry(agent.verdictEntry(false), 1)
+
+	snap := journal.ReadForArming(context.Background(), "")
+	if snap.StorageWasUnhealthy() {
+		t.Fatal("the disk regressed to the obsolete unhealthy verdict")
+	}
+	agent.verdictWriteMutex.Lock()
+	pending := agent.unrecordedVerdict
+	agent.verdictWriteMutex.Unlock()
+	if pending != nil {
+		t.Fatalf("the obsolete transition left a retained verdict: %+v", *pending)
+	}
+
+	// The busy-refused variant: the older transition parks as the retained
+	// pending verdict (busy at seq 1), the newer healthy transition
+	// records (seq 2), and the cadence retry drops the obsolete pending
+	// instead of writing it after the fact.
+	stale := agent.verdictEntry(false)
+	agent.verdictWriteMutex.Lock()
+	agent.unrecordedVerdict = &stale
+	agent.unrecordedVerdictSeq = 1
+	agent.verdictWriteMutex.Unlock()
+	agent.recordVerdictEntry(agent.verdictEntry(true), 2)
+	agent.retryUnrecordedVerdict()
+	agent.verdictWriteMutex.Lock()
+	pending = agent.unrecordedVerdict
+	agent.verdictWriteMutex.Unlock()
+	if pending != nil {
+		t.Fatalf("the cadence replayed an obsolete retained verdict: %+v", *pending)
+	}
+	snap = journal.ReadForArming(context.Background(), "")
+	if snap.StorageWasUnhealthy() {
+		t.Fatal("the disk holds the obsolete unhealthy verdict after the cadence")
 	}
 }
