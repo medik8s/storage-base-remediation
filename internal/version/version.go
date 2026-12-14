@@ -54,3 +54,7 @@ func GetFormattedBuildInfo() string {
 	info := Get()
 	return fmt.Sprintf("Build Info: %s", info.String())
 }
+
+// CI trigger only: this comment exists so the prow system-tests presubmits run
+// on a dedicated, non-merging pull request. See RHWA-1936. Do not merge.
+
