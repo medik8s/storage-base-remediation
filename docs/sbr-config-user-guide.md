@@ -149,7 +149,11 @@ oc get pods -n openshift-operators | grep -E 'storage-based-remediation|sbr'
 - **Default**: `/dev/watchdog`
 - **Description**: Path to the watchdog device on cluster nodes
 - **Notes**:
-  - Must exist on all nodes or softdog will be used as fallback
+  - The agent tries `softdog` only when the configured directory has no watchdog character device.
+  - In BlockPerNode mode, the agent qualifies the device before arming it.
+  - An existing invalid device prevents the BlockPerNode fallback.
+  - The fallback loads `softdog` with a 60-second timeout and qualifies `watchdog` in the same directory.
+  - If the load or qualification fails, BlockPerNode continues without watchdog coverage and publishes a warning.
   - Common paths: `/dev/watchdog`, `/dev/watchdog0`, `/dev/watchdog1`
 
 #### `sharedStorageClass` (string, optional)

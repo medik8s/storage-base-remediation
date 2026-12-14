@@ -577,9 +577,9 @@ func acquireBlockPerNodeHostLock(
 	return lock, nil
 }
 
-// startBlockPerNodeWatchdog qualifies and starts the watchdog feeder. An
-// invalid or unusable device returns no watchdog: the agent continues local
-// probing and condition publication without watchdog coverage.
+// startBlockPerNodeWatchdog qualifies and starts the watchdog feeder. It tries
+// softdog when no watchdog device exists. An invalid or unusable device returns
+// no watchdog, so local probing and condition publication continue without coverage.
 func startBlockPerNodeWatchdog(
 	ctx context.Context,
 	path string,
@@ -605,7 +605,7 @@ func startBlockPerNodeWatchdog(
 			return nil, nil, nil
 		}
 	default:
-		qualification, err := watchdog.QualifyWithLogger(path, log)
+		qualification, err := watchdog.QualifyWithSoftdogFallback(path, log)
 		if err != nil {
 			log.Error(err, "BlockPerNode watchdog is not qualified; continuing without watchdog coverage",
 				"reason", "WatchdogDeviceInvalid")
