@@ -434,23 +434,29 @@ func (m *RebootManager) Load(ctx context.Context) error {
 	// decision itself: an agent completes any reboot it already chose for
 	// this boot, so a re-create failure is reported, never a resume refusal
 	// that would strand a charged attempt on a node that keeps feeding.
+	// The resume latches the shutdown coordinator BEFORE the blocking
+	// flag work: the deferred startup recovery re-runs this Load while an
+	// exit may already be sealing, the flag re-creation is a filesystem
+	// call that can block past the exit's bounded caller drain, and the
+	// monotonic preserved latch must stand between the proven marker and
+	// that call - not after it. A REFUSED latch means the exit's seal
+	// won the race before this decision could claim protection: the close
+	// decision has already passed this resume, and latching behind it
+	// would stop feeds and set the committed flag for a decision whose
+	// watchdog protection no longer exists. The journal keeps the
+	// decision; the next boot's startup recovery owns it from here (the
+	// same F40 late-retention stance as every sealed recovery claim).
+	if m.Preservation != nil && !m.Preservation.MarkPreservedIfOpen() {
+		m.Log.Error(nil, "The shutdown sealed before the resumed reboot decision could claim protection; leaving it to the next boot's recovery",
+			"incidentID", arming.IncidentID)
+		return nil
+	}
 	if m.CreateFlag != nil {
 		if err := m.CreateFlag(); err != nil {
 			m.Log.Error(err,
 				"Cannot re-create the boot unit gate for the resumed reboot decision",
 				"continuation", "the decision made for this boot", "incidentID", arming.IncidentID)
 		}
-	}
-	// The resume latches the shutdown coordinator BEFORE it publishes: the
-	// deferred startup recovery re-runs this Load while an exit may already
-	// be sealing, and the monotonic preserved latch makes the resumed
-	// decision visible to the exit's close decision the same way the
-	// requested resume's claim does (F35). A sealed coordinator refuses -
-	// the F40 late-retention stance - and the committed flag the
-	// commitLatch below publishes covers every exit that reads after the
-	// caller registration resolves.
-	if m.Preservation != nil {
-		m.Preservation.MarkPreservedIfOpen()
 	}
 	m.commitLatch("resumed a reboot decision recorded in this boot", false)
 	// A resumed autonomous decision is this boot's taken decision: retain

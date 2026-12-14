@@ -1356,10 +1356,18 @@ func (s *SBRAgent) isSBRHealthy() bool {
 	return s.sbrHealthy
 }
 
+// recordHeartbeatSuccess marks one successful heartbeat and doubles as
+// the steady-cadence retry point for a retained storage verdict: a healthy
+// steady state never calls setSBRHealthy again, so a busy-refused
+// transition's evidence would otherwise wait for a state change that may
+// never come. The retry runs OUTSIDE the health lock (its own verdict lock
+// orders nothing against it - no path takes the verdict lock and then the
+// health lock).
 func (s *SBRAgent) recordHeartbeatSuccess() {
 	s.sbrHealthyMutex.Lock()
-	defer s.sbrHealthyMutex.Unlock()
 	s.lastHeartbeatTime = time.Now()
+	s.sbrHealthyMutex.Unlock()
+	s.retryUnrecordedVerdict()
 }
 
 // heartbeatStalled detects I/O that never returns, even when the failure counter
@@ -2024,15 +2032,11 @@ func (s *SBRAgent) heartbeatLoop() {
 					"maxFailures", MaxConsecutiveFailures)
 
 			} else {
-				// Success - reset failure count and update status
+				// Success - reset failure count and update status. The
+				// success hook also retries any retained storage verdict
+				// on this cadence (see recordHeartbeatSuccess).
 				s.recordHeartbeatSuccess()
 				s.resetFailureCount("heartbeat")
-				// Every successful heartbeat is also a retry point for a
-				// retained storage verdict: the healthy cadence never
-				// calls setSBRHealthy again once the state holds, so a
-				// busy-refused transition's evidence would otherwise wait
-				// for a state change that may never come.
-				s.retryUnrecordedVerdict()
 				// Only mark as healthy if it was previously unhealthy AND no remediation CR exists
 				// The regular SBR device loop will also update this
 				if !s.isSBRHealthy() {

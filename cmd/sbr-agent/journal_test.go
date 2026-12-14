@@ -867,3 +867,127 @@ func TestVerdictOrderingGapsStayClosed(t *testing.T) {
 		}
 	})
 }
+
+// The two coverage cases the fifth review round asked for: an incoming
+// sequence at or below the SETTLED sequence while a newer verdict is
+// pending (the other half of the unified guard), and a steady successful
+// heartbeat - through the real production hook - retrying a busy-refused
+// healthy verdict.
+func TestVerdictCoverageRoundFive(t *testing.T) {
+	entry := func(healthy bool) nodestate.ConditionEntry {
+		if healthy {
+			return nodestate.ConditionEntry{Type: bootunit.StorageUnhealthyConditionType,
+				Status: "False", Reason: "StorageRecovered"}
+		}
+		return nodestate.ConditionEntry{Type: bootunit.StorageUnhealthyConditionType,
+			Status: "True", Reason: "StorageFailuresExceededThreshold"}
+	}
+
+	t.Run("a stale transition below the settled sequence keeps the newer pending", func(t *testing.T) {
+		if err := initializeLogger("info"); err != nil {
+			t.Fatal(err)
+		}
+		journal, err := bootunit.NewJournal(nodestatetest.TempStateDir(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		agent := &SBRAgent{journal: journal}
+
+		// Settled at seq 4; the newer seq 6 is busy-refused into pending.
+		agent.recordVerdictEntry(entry(true), 4)
+		pendingHealthy := entry(true)
+		agent.verdictWriteMutex.Lock()
+		agent.unrecordedVerdict = &pendingHealthy
+		agent.unrecordedVerdictSeq = 6
+		agent.verdictWriteMutex.Unlock()
+
+		// The incoming seq 2 is BELOW the settled sequence: the settled
+		// half of the guard drops it without touching the pending 6.
+		agent.recordVerdictEntry(entry(false), 2)
+		agent.verdictWriteMutex.Lock()
+		pending := agent.unrecordedVerdict
+		pendingSeq := agent.unrecordedVerdictSeq
+		agent.verdictWriteMutex.Unlock()
+		if pending == nil || pendingSeq != 6 {
+			t.Fatalf("the below-settled drop cleared the newer pending: (%v, seq %d)",
+				pending != nil, pendingSeq)
+		}
+
+		// The cadence delivers the retained seq-6 verdict.
+		agent.retryUnrecordedVerdict()
+		agent.verdictWriteMutex.Lock()
+		pending = agent.unrecordedVerdict
+		agent.verdictWriteMutex.Unlock()
+		if pending != nil {
+			t.Fatalf("the cadence never delivered the retained seq-6 verdict: %+v", *pending)
+		}
+		if snapshot := journal.ReadForArming(context.Background(), ""); snapshot.StorageWasUnhealthy() {
+			t.Fatal("the below-settled stale transition reached the disk")
+		}
+	})
+
+	t.Run("a steady successful heartbeat retries a busy-refused healthy verdict", func(t *testing.T) {
+		if err := initializeLogger("info"); err != nil {
+			t.Fatal(err)
+		}
+		journal, err := bootunit.NewJournal(nodestatetest.TempStateDir(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		agent := &SBRAgent{journal: journal}
+		agent.setSBRHealthy(true) // the steady healthy state: no transition ever fires again
+
+		// The healthy transition is busy-refused and retained.
+		held := make(chan struct{})
+		holderDone := make(chan struct{})
+		go func() {
+			defer close(holderDone)
+			for {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+				err := journal.WriteBudgetState(ctx, func(*budget.State) (*budget.State, error) {
+					<-held
+					return nil, nil
+				})
+				cancel()
+				if !errors.Is(err, bootunit.ErrJournalBusy) {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+		time.Sleep(100 * time.Millisecond)
+		agent.setSBRHealthy(false)
+		agent.setSBRHealthy(true)
+		agent.verdictWriteMutex.Lock()
+		pending := agent.unrecordedVerdict
+		agent.verdictWriteMutex.Unlock()
+		if pending == nil {
+			t.Fatal("setup: the healthy transition was never retained as pending")
+		}
+
+		// A steady successful heartbeat - the real production hook, called
+		// by the heartbeat loop on every success - retries the retained
+		// verdict while admission is still busy, then delivers it after
+		// the slot clears.
+		agent.recordHeartbeatSuccess()
+		agent.verdictWriteMutex.Lock()
+		pending = agent.unrecordedVerdict
+		agent.verdictWriteMutex.Unlock()
+		if pending == nil {
+			t.Fatal("the heartbeat hook dropped the retained verdict while admission was busy")
+		}
+		close(held)
+		<-holderDone
+		journal.WaitForAdmittedWork()
+		agent.recordHeartbeatSuccess()
+		agent.verdictWriteMutex.Lock()
+		pending = agent.unrecordedVerdict
+		agent.verdictWriteMutex.Unlock()
+		if pending != nil {
+			t.Fatalf("the steady heartbeat never delivered the retained verdict: %+v", *pending)
+		}
+		if snapshot := journal.ReadForArming(context.Background(), ""); snapshot.StorageWasUnhealthy() {
+			t.Fatal("the disk holds the obsolete unhealthy verdict after the heartbeat delivery")
+		}
+	})
+}
