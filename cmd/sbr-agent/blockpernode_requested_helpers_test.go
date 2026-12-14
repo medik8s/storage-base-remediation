@@ -395,6 +395,17 @@ func (e *bpnRequestedEnv) wireWithJournal(journal *bootunit.Journal) {
 // test's temporary state directory reaches no cleanup race. It is a bounded
 // wait on observable accounting state, not on private journal flags.
 func (e *bpnRequestedEnv) accountingQuiesce() {
+	if e.journal != nil {
+		// Quiesce the journal FIRST: its admission executor runs admitted
+		// work on detached goroutines that keep writing after their caller
+		// returns, and the test's temp directory is removed right after
+		// this hook - an in-flight write racing RemoveAll is exactly the
+		// "directory not empty" CI failure class. Sealing refuses new work
+		// and draining waits for the admitted operation to actually
+		// return, so the teardown finds a genuinely idle journal.
+		e.journal.SealAdmission()
+		e.journal.WaitForAdmittedWork()
+	}
 	if e.accounting == nil {
 		return
 	}
