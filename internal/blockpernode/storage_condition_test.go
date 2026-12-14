@@ -428,7 +428,21 @@ func testWatcherCompetingNodeWriters(t *testing.T, c client.WithWatch) {
 	if winner == "agent" {
 		expectedAgent = changedAgent
 	}
-	if AgentObservation(current) != expectedAgent || !reflect.DeepEqual(Condition(current), Condition(initial)) {
+	// The condition expectation is winner-conditional: every writer that
+	// does not touch the storage condition must leave it untouched, but
+	// the WINNING watcher write legitimately refreshes the same-status
+	// condition's reason and message while preserving the timestamps -
+	// exactly the same-status rule the outer test verifies. A blanket
+	// equality against the initial condition fails whenever the watcher
+	// wins the resourceVersion race, which is scheduler-dependent (rare
+	// locally, common on loaded CI runners) and is the intermittent
+	// failure documented in issue #224.
+	expectedCondition := Condition(initial).DeepCopy()
+	if winner == "watcher" {
+		expectedCondition.Reason = "HeartbeatTimeout"
+		expectedCondition.Message = "Storage probe for target " + node.Name + ": HeartbeatTimeout"
+	}
+	if AgentObservation(current) != expectedAgent || !reflect.DeepEqual(Condition(current), expectedCondition) {
 		t.Fatalf("%s changed the agent annotation or complete storage condition", winner)
 	}
 	order, valid := CurrentOrder(current)
