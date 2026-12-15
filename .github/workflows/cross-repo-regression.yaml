@@ -1,0 +1,354 @@
+name: Cross-Repo Regression Gate
+
+# RHWA-2091 (CI-06). One gate that pins and reports the medik8s/common,
+# storage-based-remediation and tools versions it tests, so a breakage is
+# attributable to the repository whose change caused it.
+#
+# Legs:
+#   - SBR unit tests against the current medik8s/common RELEASE (a common
+#     release that breaks SBR fails here before SBR consumes it widely).
+#   - Filesystem, shared Block and BlockPerNode kind E2E legs against a
+#     pinned tools fixture (nightly and dispatch; the per-PR required
+#     Filesystem and Shared Block kind checks live in kind-e2e*.yaml and
+#     this gate does not duplicate their per-PR runs).
+#
+# Attribution: every run prints the pinned trio (common tag, SBR commit,
+# tools commit) and each job's summary says which repository's change can
+# turn it red.
+
+on:
+  pull_request:
+    branches: ['**']
+  schedule:
+    # Nightly at 03:17 UTC on the default development branch.
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      sbr_ref:
+        description: 'SBR ref (commit/branch); empty = PR head or the development branch tip'
+        required: false
+        default: ''
+      tools_ref:
+        description: 'medik8s/tools ref; empty = tools default-branch tip'
+        required: false
+        default: ''
+      common_ref:
+        description: 'medik8s/common version tag; empty = latest release'
+        required: false
+        default: ''
+      run_kind_legs:
+        description: 'Run the three kind E2E legs (slow)'
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: cross-repo-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # The SBR development branch the nightly gate tests.
+  SBR_DEVELOPMENT_BRANCH: main-RHWA-1936-feature-branch-5.9
+
+jobs:
+  resolve-versions:
+    name: cross-repo / resolve and pin versions
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      sbr_ref: ${{ steps.resolve.outputs.sbr_ref }}
+      tools_ref: ${{ steps.resolve.outputs.tools_ref }}
+      common_ref: ${{ steps.resolve.outputs.common_ref }}
+      common_kind: ${{ steps.resolve.outputs.common_kind }}
+      kind_legs: ${{ steps.resolve.outputs.kind_legs }}
+    steps:
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+
+      - name: Resolve the pinned trio
+        id: resolve
+        env:
+          DISPATCH_SBR: ${{ inputs.sbr_ref }}
+          DISPATCH_TOOLS: ${{ inputs.tools_ref }}
+          DISPATCH_COMMON: ${{ inputs.common_ref }}
+          DISPATCH_KIND: ${{ inputs.run_kind_legs }}
+        run: |
+          set -euo pipefail
+
+          # SBR under test: dispatch override, else the PR head commit, else
+          # the development branch tip (push and nightly).
+          if [ -n "${DISPATCH_SBR}" ]; then
+            SBR_REF="${DISPATCH_SBR}"
+          elif [ -n "${{ github.event.pull_request.head.sha }}" ]; then
+            SBR_REF="${{ github.event.pull_request.head.sha }}"
+          elif [ -n "${{ github.sha }}" ] && [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            SBR_REF="${{ github.sha }}"
+          else
+            SBR_REF=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" "refs/heads/${SBR_DEVELOPMENT_BRANCH}" | awk '{print $1}')
+          fi
+          [ -n "${SBR_REF}" ] || { echo "cannot resolve SBR ref" >&2; exit 1; }
+
+          # tools fixture: dispatch override, else the default-branch tip.
+          if [ -n "${DISPATCH_TOOLS}" ]; then
+            TOOLS_REF="${DISPATCH_TOOLS}"
+          else
+            TOOLS_REF=$(git ls-remote https://github.com/medik8s/tools.git refs/heads/main | awk '{print $1}')
+          fi
+          [ -n "${TOOLS_REF}" ] || { echo "cannot resolve tools ref" >&2; exit 1; }
+
+          # common: dispatch override, else the newest release tag that
+          # actually contains the packages SBR consumes (pkg/nodestate and
+          # pkg/nodeidentity). A release that predates them cannot compile
+          # SBR at all; when no release carries them yet, test the RHWA
+          # development branch tip and surface the pending release.
+          if [ -n "${DISPATCH_COMMON}" ]; then
+            COMMON_REF="${DISPATCH_COMMON}"
+            COMMON_KIND="pinned"
+          else
+            COMMON_KIND="release"
+            COMMON_REF=""
+            for tag in $(git ls-remote --tags https://github.com/medik8s/common.git 'refs/tags/v[0-9]*' \
+              | sed 's|.*refs/tags/||' | grep -v '\^{}$' | sort -rV); do
+              if gh api "repos/medik8s/common/contents/pkg/nodestate?ref=${tag}" --silent 2>/dev/null \
+                 && gh api "repos/medik8s/common/contents/pkg/nodeidentity?ref=${tag}" --silent 2>/dev/null; then
+                COMMON_REF="${tag}"
+                break
+              fi
+            done
+            if [ -z "${COMMON_REF}" ]; then
+              COMMON_KIND="branch-tip (release pending)"
+              SHA=$(git ls-remote https://github.com/medik8s/common.git \
+                refs/heads/main-RHWA-1936-feature-branch-5.0 | awk '{print $1}')
+              [ -n "${SHA}" ] || { echo "cannot resolve common branch tip" >&2; exit 1; }
+              # Resolve the SHA to its module pseudo-version for go.mod.
+              COMMON_REF=$(go list -m "github.com/medik8s/common@${SHA}" | awk '{print $2}')
+            fi
+          fi
+          [ -n "${COMMON_REF}" ] || { echo "cannot resolve common ref" >&2; exit 1; }
+
+          # Kind legs: explicit dispatch choice; nightly always; PRs only when
+          # the change touches the cross-repo surfaces the legs cover.
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            [ "${DISPATCH_KIND}" = "true" ] && KIND_LEGS=true || KIND_LEGS=false
+          elif [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
+            KIND_LEGS=true
+          elif git diff --name-only -z "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" 2>/dev/null \
+               | grep -qz -E '(^|/)(go\.mod|go\.sum|vendor/|test/e2e/|config/)'; then
+            KIND_LEGS=true
+          else
+            KIND_LEGS=false
+          fi
+
+          echo "sbr_ref=${SBR_REF}"      >> "$GITHUB_OUTPUT"
+          echo "tools_ref=${TOOLS_REF}"  >> "$GITHUB_OUTPUT"
+          echo "common_ref=${COMMON_REF}" >> "$GITHUB_OUTPUT"
+          echo "common_kind=${COMMON_KIND}" >> "$GITHUB_OUTPUT"
+          echo "kind_legs=${KIND_LEGS}"  >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Cross-repo gate: pinned versions"
+            echo ""
+            echo "| Repository | Version under test |"
+            echo "|---|---|"
+            echo "| medik8s/common | \`${COMMON_REF}\` (${COMMON_KIND}) |"
+            echo "| ${GITHUB_REPOSITORY} | \`${SBR_REF}\` |"
+            echo "| medik8s/tools | \`${TOOLS_REF}\` |"
+            echo ""
+            echo "Kind legs in this run: \`${KIND_LEGS}\`"
+            echo ""
+            echo "Attribution: a failure of 'SBR unit tests vs common release' points at the common release (or SBR's own pinned contract); a kind-leg failure with these unchanged pins points at the SBR commit or the pinned tools fixture."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  sbr-unit-vs-common-release:
+    name: cross-repo / SBR unit tests vs common release
+    needs: resolve-versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      COMMON_REF: ${{ needs.resolve-versions.outputs.common_ref }}
+      COMMON_KIND: ${{ needs.resolve-versions.outputs.common_kind }}
+      SBR_REF: ${{ needs.resolve-versions.outputs.sbr_ref }}
+      TOOLS_REF: ${{ needs.resolve-versions.outputs.tools_ref }}
+    steps:
+      - name: Checkout SBR at the pinned commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SBR_REF }}
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Pin the common release over any replace
+        env:
+          # The tree vendors its dependencies: every go command in this step
+          # sees past the pre-replace vendor tree, which is rebuilt after.
+          GOFLAGS: -mod=mod
+        run: |
+          set -euo pipefail
+          go mod edit -dropreplace=github.com/medik8s/common
+          from=$(go list -m -f '{{.Version}}' github.com/medik8s/common)
+          go mod edit -replace="github.com/medik8s/common=github.com/medik8s/common@${COMMON_REF}"
+          echo "Re-pinned github.com/medik8s/common from ${from} to the release ${COMMON_REF}" | tee -a "$GITHUB_STEP_SUMMARY"
+          # The tree vendors its dependencies: -mod=mod lets the go.sum and
+          # vendor directory be rebuilt for the re-pinned module.
+          go mod tidy
+          go mod vendor
+          go mod verify
+
+      - name: Build
+        run: go build ./...
+
+      - name: Resolve the envtest assets path
+        run: |
+          VER=$(go list -m -f '{{.Version}}' sigs.k8s.io/controller-runtime | awk -F'[v.]' '{printf "release-%d.%d", $2, $3}')
+          K8S=$(go list -m -f '{{.Version}}' k8s.io/api | awk -F'[v.]' '{printf "1.%d", $3}')
+          ASSETS=$(GOFLAGS=-mod=mod go run "sigs.k8s.io/controller-runtime/tools/setup-envtest@${VER}" use "${K8S}" --bin-dir "$(pwd)/bin" -p path)
+          echo "KUBEBUILDER_ASSETS=${ASSETS}" >> "$GITHUB_ENV"
+          echo "envtest assets: ${ASSETS}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Unit tests against the common release
+        timeout-minutes: 30
+        run: go test $(go list ./... | grep -v -E '/e2e') -timeout 25m
+
+      - name: Attribution
+        if: ${{ failure() }}
+        run: |
+          {
+            echo "### Attribution"
+            echo ""
+            echo "The SBR suite passed for the tree at \`${SBR_REF}\` fails against medik8s/common \`${COMMON_REF}\` (${COMMON_KIND}). Check whether the common change broke a consumed contract (pkg/nodestate, pkg/nodeidentity) before treating this as an SBR defect."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+  kind-e2e-leg:
+    name: cross-repo / kind ${{ matrix.leg }}
+    needs: resolve-versions
+    if: needs.resolve-versions.outputs.kind_legs == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: filesystem
+            cluster: cross-fs
+            kind_block_storage: ''
+            kind_block_mode: ''
+            label_filter: ''
+          - leg: shared-block
+            cluster: cross-block
+            kind_block_storage: 'true'
+            kind_block_mode: ''
+            label_filter: 'block'
+          - leg: block-per-node
+            cluster: cross-bpn
+            kind_block_storage: 'true'
+            kind_block_mode: 'per-node'
+            label_filter: 'block'
+    env:
+      TOOLS_DIR: ${{ github.workspace }}/.tools
+      MEDIK8S_CLUSTER_NAME: ${{ matrix.cluster }}
+      CONTAINER_TOOL: docker
+      KIND_BLOCK_STORAGE: ${{ matrix.kind_block_storage }}
+      KIND_BLOCK_MODE: ${{ matrix.kind_block_mode }}
+      KIND_BLOCK_STATE_DIR: ${{ github.workspace }}/dist/${{ matrix.cluster }}
+      KUBECONFIG: ${{ github.workspace }}/dist/${{ matrix.cluster }}/kubeconfig
+      SETUP_NULL_DEVICE_WATCHDOG: 'true'
+      MEDIK8S_REGISTRY_NAME: kind-registry
+      MEDIK8S_REGISTRY_PORT: '5000'
+      IMAGE_REGISTRY: kind-registry:5000/medik8s
+      OPM_RENDER_FLAGS: --skip-tls-verify
+      OPERATOR_NAMESPACE: sbr-operator-system
+      SBR_REF: ${{ needs.resolve-versions.outputs.sbr_ref }}
+      TOOLS_REF: ${{ needs.resolve-versions.outputs.tools_ref }}
+      LABEL_FILTER: ${{ matrix.label_filter }}
+    steps:
+      - name: Checkout SBR at the pinned commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SBR_REF }}
+          persist-credentials: false
+
+      - name: Checkout the pinned tools fixture
+        run: |
+          git clone --depth 1 https://github.com/medik8s/tools.git "${TOOLS_DIR}"
+          git -C "${TOOLS_DIR}" fetch --depth 1 origin "${TOOLS_REF}"
+          git -C "${TOOLS_DIR}" checkout --detach FETCH_HEAD
+          echo "tools fixture pinned at $(git -C "${TOOLS_DIR}" rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install operator-sdk
+        run: |
+          make operator-sdk
+          sudo cp ./bin/operator-sdk /usr/local/bin/
+
+      - name: Load loop kernel module on runner
+        run: sudo modprobe loop
+
+      - name: Create the Kind cluster
+        run: make dev-setup
+
+      - name: Prepare operator namespace
+        run: |
+          kubectl create ns ${OPERATOR_NAMESPACE} --dry-run=client -o yaml | kubectl apply -f -
+          kubectl label --overwrite ns ${OPERATOR_NAMESPACE} \
+            pod-security.kubernetes.io/enforce=privileged \
+            pod-security.kubernetes.io/audit=privileged \
+            pod-security.kubernetes.io/warn=privileged
+
+      - name: Build and push operator + agent images
+        run: make build-images push-images
+
+      - name: Build and push OLM bundle
+        run: make bundle bundle-build bundle-push
+
+      - name: Deploy SBR via OLM bundle
+        run: |
+          SBR_TAG=$(make -s print-image-tag)
+          operator-sdk run bundle -n ${OPERATOR_NAMESPACE} --use-http \
+            --timeout 5m \
+            ${IMAGE_REGISTRY}/storage-based-remediation-operator-bundle:${SBR_TAG}
+
+      - name: Wait for operator to be ready
+        run: make dev-wait
+
+      - name: Run the SBR e2e suite for the leg
+        timeout-minutes: 60
+        env:
+          CERT_MANAGER_INSTALL_SKIP: 'true'
+          E2E_KIND: 'true'
+          OPERATOR_NS: sbr-operator-system
+        run: make test-e2e
+
+      - name: Debug on failure
+        if: ${{ failure() }}
+        run: make dev-ci-debug || true
+
+      - name: Attribution
+        if: ${{ failure() }}
+        run: |
+          {
+            echo "### Attribution (${{ matrix.leg }} leg)"
+            echo ""
+            echo "Leg pinned at SBR \`${SBR_REF}\`, tools \`${TOOLS_REF}\`. The per-PR kind-e2e jobs already pass for the SBR head; a failure unique to this leg therefore points at the pinned tools fixture or the cross-repo combination, not at the PR alone."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+      - name: Teardown Kind cluster
+        if: ${{ always() }}
+        run: make dev-teardown || true
