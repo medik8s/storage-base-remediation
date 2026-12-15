@@ -182,11 +182,11 @@ func (r *SBRRemediationReconciler) orphanNotFoundEvidence(
 	return fmt.Errorf("release the orphaned owner on Node %q: %w", nodeName, cause)
 }
 
-// ownerAbsentLive reports whether no live remediation CR across all
-// namespaces carries the owner UID. A live CR that is itself deleting still
+// ownerAbsentLive reports whether no live remediation CR in any trusted
+// namespace carries the owner UID. A live CR that is itself deleting still
 // counts as live: its own release path finishes its deletion, and a
 // same-name replacement with another UID never keeps the old UID alive.
-// Only a complete unfiltered list answers - every page, no continuation left
+// Only a complete list of trusted requests answers - every page, no continuation left
 // and a failed one is an unknown that the caller treats as no permission to
 // release.
 func (r *SBRRemediationReconciler) ownerAbsentLive(

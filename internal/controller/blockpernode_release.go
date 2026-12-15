@@ -95,13 +95,16 @@ func (r *SBRRemediationReconciler) listAllNodesLive(ctx context.Context) ([]core
 	}
 }
 
-// listAllRequestsLive pages through every remediation request across all
-// namespaces. A result is usable only when the last page reports no
+// listAllRequestsLive pages across all namespaces and returns trusted requests.
+// A result is usable only when the last page reports no
 // continuation: an incomplete list never authorizes an absence or an
 // ordering decision.
 func (r *SBRRemediationReconciler) listAllRequestsLive(
 	ctx context.Context,
 ) ([]medik8sv1alpha1.StorageBasedRemediation, error) {
+	if r.Gate == nil {
+		return nil, fmt.Errorf("request evidence requires namespace trust")
+	}
 	requests := []medik8sv1alpha1.StorageBasedRemediation{}
 	token := ""
 	for {
@@ -109,7 +112,11 @@ func (r *SBRRemediationReconciler) listAllRequestsLive(
 		if err := r.apiReader.List(ctx, &page, client.Continue(token)); err != nil {
 			return nil, fmt.Errorf("list requests across namespaces: %w", err)
 		}
-		requests = append(requests, page.Items...)
+		for _, request := range page.Items {
+			if r.Gate.Trust().IsTrusted(request.Namespace) {
+				requests = append(requests, request)
+			}
+		}
 		if page.Continue == "" {
 			return requests, nil
 		}

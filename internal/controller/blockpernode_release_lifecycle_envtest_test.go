@@ -205,6 +205,9 @@ var _ = Describe("BlockPerNode release and access: lifecycle", func() {
 				node := envClaimLiveNode(fixture.node.Name)
 				node.Spec.Unschedulable = false
 				Expect(k8sClient.Update(ctx, node)).To(Succeed())
+				Eventually(func() bool {
+					return envClaimLiveNode(fixture.node.Name).Spec.Unschedulable
+				}, 20*time.Second, 50*time.Millisecond).Should(BeTrue())
 			})
 
 			Expect(updates).To(HaveLen(2), "the admin removal and one repair write")
