@@ -80,6 +80,22 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 		retiring = append(retiring, updated)
 	}
 
+	// peers release every restriction on the retiring Nodes, and
+	// each agent stops with saved evidence, before watchers, agents, and
+	// permissions go.
+	gate, err := r.trackRetirement(ctx, config, retiring)
+	if err != nil {
+		return retry, err
+	}
+	retirement = gate.status
+	inventoryPending = retirementInventoryPending(retirement)
+	pending = deleting && !gate.complete()
+	if deleting && gate.releasesPending {
+		result := newStructuralResult()
+		result.failures["RetirementPending"] = true
+		return retry, r.writeWatcherStatus(ctx, config, result)
+	}
+
 	scope := []client.ListOption{client.InNamespace(config.Namespace), client.MatchingLabels{blockpernode.ConfigurationUIDLabel: string(config.UID)}}
 	var deployments appsv1.DeploymentList
 	if err := r.liveReader().List(ctx, &deployments, scope...); err != nil {
@@ -110,6 +126,10 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 			continue
 		}
 		waitingGroups[group] = true
+		if deleting && gate.shutdownPending {
+			//watchers stay until every agent stopped.
+			continue
+		}
 		if d.DeletionTimestamp.IsZero() {
 			err := r.Delete(ctx, d, client.PropagationPolicy(metav1.DeletePropagationForeground), client.Preconditions{UID: &d.UID, ResourceVersion: &d.ResourceVersion})
 			if client.IgnoreNotFound(err) != nil {
@@ -129,9 +149,14 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 		if daemon.Labels[blockpernode.ConfigurationUIDLabel] == string(config.UID) || ownedBy(daemon, config.UID) {
 			producerUIDs[daemon.UID] = true
 		}
-		if deleting && !pending && daemon.DeletionTimestamp.IsZero() && (legacySharedDaemonSet(config, daemon) || managedProbeDaemonSet(config, daemon)) {
+		if deleting && !gate.releasesPending && daemon.DeletionTimestamp.IsZero() && (legacySharedDaemonSet(config, daemon) || managedProbeDaemonSet(config, daemon)) {
 			err := r.Delete(ctx, daemon, client.PropagationPolicy(metav1.DeletePropagationForeground), client.Preconditions{UID: &daemon.UID, ResourceVersion: &daemon.ResourceVersion})
 			if client.IgnoreNotFound(err) != nil {
+				return retry, err
+			}
+		}
+		if !deleting && len(gate.releasedNodes) != 0 && daemon.DeletionTimestamp.IsZero() && managedProbeDaemonSet(config, daemon) {
+			if err := r.excludeReleasedAgents(ctx, daemon, gate.releasedNodes); err != nil {
 				return retry, err
 			}
 		}
