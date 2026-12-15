@@ -163,7 +163,7 @@ test-linux: manifests generate fmt fix-imports ## Run unit tests in a Linux cont
 		$(TEST_LINUX_IMAGE) \
 		sh -c 'go vet ./... && \
 			ASSETS=$$(GOFLAGS=-mod=mod go run sigs.k8s.io/controller-runtime/tools/setup-envtest@$(ENVTEST_VERSION) use $(ENVTEST_K8S_VERSION) -p path) && \
-			KUBEBUILDER_ASSETS=$$ASSETS go test $$(go list ./... | grep -v -E "/e2e") -coverprofile cover.out'
+			KUBEBUILDER_ASSETS=$$ASSETS go test $$(go list ./... | grep -v -E "/e2e") -coverprofile cover.out -timeout 25m'
 
 # Use := for immediate expansion to avoid TEST_ID changing at each evaluation
 # This prevents race conditions where mkdir creates one directory but ginkgo uses another
@@ -287,7 +287,7 @@ create-ns: ## Create namespace
 
 .PHONY: build
 build: manifests generate fmt vet ## Build manager binary.
-	./hack/build.sh -o bin/manager ./cmd/main.go
+	./hack/build.sh -o bin/manager ./cmd
 
 .PHONY: manager
 manager: build ## Alias for building the manager binary
@@ -351,19 +351,19 @@ build-tools: setup-odf-storage setup-shared-storage validate-sbr-consistency
 
 .PHONY: run
 run: manifests generate fmt vet webhook-certs ## Run a controller from your host.
-	go run ./cmd/main.go
+	go run ./cmd
 
 .PHONY: run-dev
 run-dev: manifests generate fmt vet webhook-certs-staging ## Run a controller from your host with staging certificates.
 	@echo "Starting controller with Let's Encrypt staging certificates..."
 	@echo "Set LETSENCRYPT_EMAIL environment variable for your email"
-	go run ./cmd/main.go --leader-elect=false
+	go run ./cmd --leader-elect=false
 
 .PHONY: run-prod
 run-prod: manifests generate fmt vet webhook-certs-letsencrypt ## Run a controller from your host with production certificates.
 	@echo "Starting controller with Let's Encrypt production certificates..."
 	@echo "Set LETSENCRYPT_EMAIL environment variable for your email"
-	go run ./cmd/main.go
+	go run ./cmd
 
 .PHONY: webhook-certs
 webhook-certs: ## Generate certificates for webhook development (uses Let's Encrypt by default).

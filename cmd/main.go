@@ -309,7 +309,15 @@ func main() {
 		setupLog.Info("Leader election DISABLED - this instance will handle SBR config controller")
 	}
 
+	configGate, err := setupBoundary(mgr)
+	if err != nil {
+		setupLog.Error(err, "unable to configure namespace boundary")
+		os.Exit(1)
+	}
+	runBoundaryPreflight(mgr, configGate.Trust())
+
 	if err := (&controller.StorageBasedRemediationConfigReconciler{
+		Gate:     configGate,
 		Client:   mgr.GetClient(),
 		Scheme:   mgr.GetScheme(),
 		Recorder: mgr.GetEventRecorderFor("sbr-config-controller"),

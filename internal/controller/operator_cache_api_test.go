@@ -135,6 +135,9 @@ func testOperatorCacheMatchingPod(t *testing.T) {
 		}
 		return false
 	}, "matching Ready transition produced no assignment before the periodic boundary")
+	cacheEventually(t, boundary, func() bool {
+		return cacheReconcileCount() > counter
+	}, "watch-driven reconciliation did not finish before the periodic boundary")
 	var delivered, write time.Time
 	controllerWrites := map[string]time.Time{}
 	for _, record := range f.trace.snapshot() {

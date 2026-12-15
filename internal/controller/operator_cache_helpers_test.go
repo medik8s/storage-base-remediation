@@ -198,6 +198,7 @@ func (f *operatorCacheFixture) start(registered bool) {
 	if registered {
 		f.t.Setenv(api.RelatedImageAgent, "example.test/sbr:cache")
 		r := &StorageBasedRemediationConfigReconciler{Client: manager.GetClient(), Scheme: f.scheme, Recorder: manager.GetEventRecorderFor("sbrconfig"), isOpenShift: ptr.To(false)}
+		r.Gate = testBoundaryGate(f.t, "ns", manager.GetClient(), StorageBasedRemediationConfigFinalizerName)
 		if err := r.SetupWithManager(manager); err != nil {
 			f.t.Fatal(err)
 		}

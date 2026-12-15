@@ -1,7 +1,7 @@
 #!/bin/bash -ex
 
 # Usage: ./hack/build.sh -o <binary> <package>
-#   e.g. ./hack/build.sh -o bin/manager ./cmd/main.go
+#   e.g. ./hack/build.sh -o bin/manager ./cmd
 #   e.g. ./hack/build.sh -o bin/sbr-agent ./cmd/sbr-agent
 
 VERSION=${VERSION:-$(sed -n 's/^DEFAULT_VERSION := //p' Makefile)}
@@ -9,7 +9,7 @@ VERSION=${VERSION:-$(sed -n 's/^DEFAULT_VERSION := //p' Makefile)}
 GIT_VERSION=$(git describe --always --tags --dirty || true)
 GIT_COMMIT=$(git rev-list -1 HEAD || true)
 COMMIT=${CI_COMMIT:-${GIT_COMMIT}}
-BUILD_DATE=$(date --utc -Iseconds)
+BUILD_DATE=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 
 mkdir -p bin
 
