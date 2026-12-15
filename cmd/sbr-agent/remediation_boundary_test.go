@@ -157,4 +157,19 @@ func TestSharedBoundaryAPIErrorsKeepCallerDecisions(t *testing.T) {
 			t.Fatalf("API error feeding=%v, spent=%v", got, spent)
 		}
 	}
+	s.heartbeatDevice = mocks.NewMockBlockDevice("/tmp/boundary-api-error-heartbeat", 1024*1024)
+	s.nodeID = 1
+	s.heartbeatInterval = 10 * time.Millisecond
+	s.sbrHealthy = false
+	heartbeatCtx, cancel := context.WithCancel(context.Background())
+	s.ctx = heartbeatCtx
+	done := make(chan struct{})
+	go func() { defer close(done); s.heartbeatLoop() }()
+	time.Sleep(100 * time.Millisecond)
+	healthy := s.isSBRHealthy()
+	cancel()
+	<-done
+	if !healthy {
+		t.Fatal("heartbeat recovery changed its API-error behavior")
+	}
 }

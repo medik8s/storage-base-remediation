@@ -432,11 +432,13 @@ func bypassBoundaryAdmission(namespace *corev1.Namespace) {
 		configuration := &admissionv1.ValidatingWebhookConfiguration{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: ref.configuration}, configuration)).To(Succeed())
 		before := configuration.DeepCopy()
+		selectorWasNil := false
 		for i := range configuration.Webhooks {
 			if configuration.Webhooks[i].Name != ref.name {
 				continue
 			}
 			selector := configuration.Webhooks[i].NamespaceSelector
+			selectorWasNil = selector == nil
 			if selector == nil {
 				selector = &metav1.LabelSelector{}
 			}
@@ -458,7 +460,7 @@ func bypassBoundaryAdmission(namespace *corev1.Namespace) {
 					return expression.Key == boundaryTestLabel && expression.Operator == metav1.LabelSelectorOpNotIn &&
 						slices.Equal(expression.Values, []string{namespace.Labels[boundaryTestLabel]})
 				})
-				if len(selector.MatchExpressions) == 0 && len(selector.MatchLabels) == 0 {
+				if selectorWasNil && len(selector.MatchExpressions) == 0 && len(selector.MatchLabels) == 0 {
 					configuration.Webhooks[i].NamespaceSelector = nil
 				}
 			}

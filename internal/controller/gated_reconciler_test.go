@@ -186,3 +186,31 @@ func TestRemediationBoundaryKeys(t *testing.T) {
 		t.Fatal("registered remediation without a gate")
 	}
 }
+
+func TestRemediationBoundaryPropagatesReadAndPatchErrors(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := api.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	deleting := metav1.Now()
+	obj := &api.StorageBasedRemediation{ObjectMeta: metav1.ObjectMeta{
+		Name: "node", Namespace: "tenant", DeletionTimestamp: &deleting,
+		Finalizers: []string{SBRRemediationFinalizer, "example.test/keep"},
+	}}
+	injected := errors.New("finalizer patch unavailable")
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(obj).WithInterceptorFuncs(interceptor.Funcs{
+		Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
+			return injected
+		},
+	}).Build()
+	gate := testBoundaryGate(t, "sbr-operator-system", c, SBRRemediationFinalizer)
+	r := &GatedRemediationReconciler{Gate: gate, Reader: c, Next: &SBRRemediationReconciler{}}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)}
+	if _, err := r.Reconcile(context.Background(), req); !errors.Is(err, injected) {
+		t.Fatalf("patch error did not propagate: %v", err)
+	}
+	r.Reader = boundaryReadError{err: injected}
+	if _, err := r.Reconcile(context.Background(), req); !errors.Is(err, injected) {
+		t.Fatalf("read error did not propagate: %v", err)
+	}
+}

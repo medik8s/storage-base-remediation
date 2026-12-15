@@ -31,7 +31,9 @@ mkdir "$cert_dir"
 "$KUBECTL" create namespace "$namespace" --dry-run=client -o yaml | "$KUBECTL" apply -f -
 "$KUBECTL" -n "$namespace" get secret webhook-server-certs --ignore-not-found -o json > "$work/secret.json"
 "$KUBECTL" get validatingwebhookconfigurations -o json > "$work/installed.json"
-yq -o=json -I=0 '.items[].webhooks[] | select(.name == "vstoragebasedremediation.kb.io" or .name == "vstoragebasedremediationconfig.kb.io")' \
+yq -o=json -I=0 '.items[].webhooks[] | select(.name == "vstoragebasedremediation.kb.io" or
+  .name == "vstoragebasedremediationconfig.kb.io" or
+  (.clientConfig.service.name == "sbr-operator-webhook-service" and .clientConfig.service.namespace == "sbr-operator-system"))' \
   "$work/installed.json" > "$work/entries.jsonl"
 
 installed_bundle=
