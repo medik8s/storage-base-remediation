@@ -668,6 +668,7 @@ func cleanupControlledReconciler(
 	Expect(err).NotTo(HaveOccurred())
 
 	r := &SBRRemediationReconciler{
+		Gate:     testBoundaryGate(ginkgo.GinkgoT(), fixture.config.Namespace, controlledClient, SBRRemediationFinalizer),
 		Client:   controlledClient,
 		Scheme:   k8sClient.Scheme(),
 		Recorder: record.NewFakeRecorder(64),

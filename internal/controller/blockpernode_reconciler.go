@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/medik8s/common/pkg/annotations"
+	"github.com/medik8s/common/pkg/boundary"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -78,10 +79,10 @@ func isOlderRequest(a, b *medik8sv1alpha1.StorageBasedRemediation) bool {
 // requestExistsBefore scans a request list for an older request of the same
 // Node. The list may come from the manager cache.
 func requestExistsBefore(
-	items []medik8sv1alpha1.StorageBasedRemediation, current *medik8sv1alpha1.StorageBasedRemediation,
+	items []medik8sv1alpha1.StorageBasedRemediation, current *medik8sv1alpha1.StorageBasedRemediation, trust *boundary.Trust,
 ) bool {
 	for i := range items {
-		if isNewerRequest(&items[i], current) {
+		if trust.IsTrusted(items[i].Namespace) && isNewerRequest(&items[i], current) {
 			return true
 		}
 	}
@@ -93,11 +94,14 @@ func requestExistsBefore(
 // namespace, against live data, so it is the check the write gate uses.
 func (r *SBRRemediationReconciler) isActiveRequest(ctx context.Context,
 	currentSbrCR *medik8sv1alpha1.StorageBasedRemediation) (bool, error) {
+	if r.Gate == nil {
+		return false, fmt.Errorf("episode selection requires namespace trust")
+	}
 	var all medik8sv1alpha1.StorageBasedRemediationList
 	if err := r.apiReader.List(ctx, &all); err != nil {
 		return false, fmt.Errorf("failed to list StorageBasedRemediation resources: %w", err)
 	}
-	return !requestExistsBefore(all.Items, currentSbrCR), nil
+	return !requestExistsBefore(all.Items, currentSbrCR, r.Gate.Trust()), nil
 }
 
 // isActiveRequestEarly is the scan before any write. It reads through the
@@ -106,11 +110,14 @@ func (r *SBRRemediationReconciler) isActiveRequest(ctx context.Context,
 // the write gate repeats the check against live data before every Node write.
 func (r *SBRRemediationReconciler) isActiveRequestEarly(ctx context.Context,
 	currentSbrCR *medik8sv1alpha1.StorageBasedRemediation) (bool, error) {
+	if r.Gate == nil {
+		return false, fmt.Errorf("episode selection requires namespace trust")
+	}
 	var all medik8sv1alpha1.StorageBasedRemediationList
 	if err := r.List(ctx, &all); err != nil {
 		return false, fmt.Errorf("failed to list StorageBasedRemediation resources: %w", err)
 	}
-	return !requestExistsBefore(all.Items, currentSbrCR), nil
+	return !requestExistsBefore(all.Items, currentSbrCR, r.Gate.Trust()), nil
 }
 
 // SetBlockPerNode makes the reconciler handle requests in BlockPerNode mode.
@@ -229,12 +236,15 @@ func (r *SBRRemediationReconciler) bindRequest(
 func (r *SBRRemediationReconciler) configByUID(
 	ctx context.Context, uid types.UID,
 ) (*medik8sv1alpha1.StorageBasedRemediationConfig, error) {
+	if r.Gate == nil {
+		return nil, fmt.Errorf("configuration lookup requires namespace trust")
+	}
 	var configs medik8sv1alpha1.StorageBasedRemediationConfigList
 	if err := r.apiReader.List(ctx, &configs); err != nil {
 		return nil, fmt.Errorf("list configurations: %w", err)
 	}
 	for i := range configs.Items {
-		if configs.Items[i].UID == uid {
+		if r.Gate.Trust().IsTrusted(configs.Items[i].Namespace) && configs.Items[i].UID == uid {
 			return &configs.Items[i], nil
 		}
 	}

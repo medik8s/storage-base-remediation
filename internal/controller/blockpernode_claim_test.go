@@ -23,6 +23,7 @@ import (
 	"time"
 
 	commonannotations "github.com/medik8s/common/pkg/annotations"
+	"github.com/medik8s/common/pkg/boundary"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -146,6 +147,8 @@ func newClaimReconciler(objects ...client.Object) (*SBRRemediationReconciler, cl
 		Scheme:   scheme,
 		Recorder: record.NewFakeRecorder(64),
 	}
+	trust, _ := boundary.NewTrust(claimConfigNS)
+	reconciler.Gate, _ = boundary.NewGate(trust, boundary.WithClient(fakeClient), boundary.WithOwnedFinalizers(SBRRemediationFinalizer))
 	reconciler.SetOwnNodeInfo(1, claimNodeName)
 	reconciler.SetSBRConfigRef(claimConfigName, claimConfigNS)
 	reconciler.SetSBRDevices(nil, nil)
@@ -221,15 +224,15 @@ var _ = Describe("BlockPerNode claim: the active request", func() {
 	)
 
 	It("reports true for the only request of the Node", func() {
-		only := claimRequest(claimNodeName, "ns-a", "aaaa", earlier)
+		only := claimRequest(claimNodeName, claimConfigNS, "aaaa", earlier)
 		reconciler, _ := newClaimReconciler(only)
 
 		Expect(reconciler.isActiveRequest(context.Background(), only)).To(BeTrue())
 	})
 
 	It("reports true only for the older of two requests in different namespaces", func() {
-		older := claimRequest(claimNodeName, "ns-a", "aaaa", earlier)
-		newer := claimRequest(claimNodeName, "ns-b", "bbbb", later)
+		older := claimRequest(claimNodeName, claimConfigNS, "aaaa", earlier)
+		newer := claimRequest(claimNodeName, "openshift-workload-availability-eu", "bbbb", later)
 		reconciler, _ := newClaimReconciler(older, newer)
 
 		Expect(reconciler.isActiveRequest(context.Background(), older)).To(BeTrue())
@@ -237,29 +240,29 @@ var _ = Describe("BlockPerNode claim: the active request", func() {
 	})
 
 	It("ignores requests that target another Node", func() {
-		mine := claimRequest(claimNodeName, "ns-a", "bbbb", later)
-		other := claimRequest(claimOtherNodeName, "ns-b", "aaaa", earlier)
+		mine := claimRequest(claimNodeName, claimConfigNS, "bbbb", later)
+		other := claimRequest(claimOtherNodeName, "openshift-workload-availability-eu", "aaaa", earlier)
 		reconciler, _ := newClaimReconciler(mine, other)
 
 		Expect(reconciler.isActiveRequest(context.Background(), mine)).To(BeTrue())
 	})
 
 	It("counts an older request that is being deleted as still existing", func() {
-		deleting := claimRequest(claimNodeName, "ns-a", "aaaa", earlier)
+		deleting := claimRequest(claimNodeName, claimConfigNS, "aaaa", earlier)
 		deleting.Finalizers = []string{SBRRemediationFinalizer}
 		deletionTime := metav1.NewTime(later)
 		deleting.DeletionTimestamp = &deletionTime
 
-		newer := claimRequest(claimNodeName, "ns-b", "bbbb", later)
+		newer := claimRequest(claimNodeName, "openshift-workload-availability-eu", "bbbb", later)
 		reconciler, _ := newClaimReconciler(deleting, newer)
 
 		Expect(reconciler.isActiveRequest(context.Background(), newer)).To(BeFalse())
 	})
 
 	It("follows the node-name annotation rather than the request name", func() {
-		mine := claimRequest("request-a", "ns-a", "bbbb", later)
+		mine := claimRequest("request-a", claimConfigNS, "bbbb", later)
 		mine.Annotations = map[string]string{commonannotations.NodeNameAnnotation: claimNodeName}
-		other := claimRequest(claimNodeName, "ns-b", "aaaa", earlier)
+		other := claimRequest(claimNodeName, "openshift-workload-availability-eu", "aaaa", earlier)
 		reconciler, _ := newClaimReconciler(mine, other)
 
 		Expect(reconciler.isActiveRequest(context.Background(), mine)).To(BeFalse())
@@ -554,7 +557,7 @@ var _ = Describe("BlockPerNode claim: the eligibility gate", func() {
 
 	It("refuses when an older request for the same Node exists", func() {
 		remediation := claimBoundRequest("bbbb")
-		older := claimRequest(claimNodeName, "ns-other", "aaaa", remediation.CreationTimestamp.Add(-time.Minute))
+		older := claimRequest(claimNodeName, "openshift-workload-availability-eu", "aaaa", remediation.CreationTimestamp.Add(-time.Minute))
 		reconciler, _ := newClaimReconciler(remediation, older, claimNode(), claimConfig(claimConfigUID, false))
 
 		Expect(runGate(reconciler, remediation, claimNode())).To(MatchError(errCannotAct))

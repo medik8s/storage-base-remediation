@@ -173,6 +173,7 @@ func requestedSpecState(mutate ...func(*medik8sv1alpha1.StorageBasedRemediation,
 		WithStatusSubresource(&medik8sv1alpha1.StorageBasedRemediation{}).
 		Build()
 	reconciler := &SBRRemediationReconciler{
+		Gate:     testBoundaryGate(GinkgoT(), claimConfigNS, fakeClient, SBRRemediationFinalizer),
 		Client:   fakeClient,
 		Scheme:   scheme,
 		Recorder: record.NewFakeRecorder(64),

@@ -68,7 +68,7 @@ type envClaimFixture struct {
 
 // envClaimNamespace creates a namespace and returns its name.
 func envClaimNamespace() string {
-	name := envClaimName("ns")
+	name := "openshift-workload-availability-" + envClaimName("ns")
 	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}
 	Expect(k8sClient.Create(ctx, namespace)).To(Succeed())
 	return name
@@ -166,6 +166,7 @@ func envClaimReconcilerWithNodes(
 	fixture *envClaimFixture, ownNodeName string, nodes noderestrictions.NodeClient,
 ) *SBRRemediationReconciler {
 	reconciler := &SBRRemediationReconciler{
+		Gate:     testBoundaryGate(GinkgoT(), fixture.config.Namespace, k8sClient, SBRRemediationFinalizer),
 		Client:   k8sClient,
 		Scheme:   k8sClient.Scheme(),
 		Recorder: record.NewFakeRecorder(64),
@@ -187,6 +188,7 @@ func envClaimReconcilerWithNodes(
 // a peer.
 func envClaimReconciler(fixture *envClaimFixture, ownNodeName string) *SBRRemediationReconciler {
 	reconciler := &SBRRemediationReconciler{
+		Gate:     testBoundaryGate(GinkgoT(), fixture.config.Namespace, k8sClient, SBRRemediationFinalizer),
 		Client:   k8sClient,
 		Scheme:   k8sClient.Scheme(),
 		Recorder: record.NewFakeRecorder(64),

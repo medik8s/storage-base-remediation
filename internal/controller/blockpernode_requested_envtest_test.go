@@ -138,6 +138,7 @@ func requestedEnvReconciler(
 	fixture *envClaimFixture, executor *blockpernode.RequestedExecutor,
 ) *SBRRemediationReconciler {
 	reconciler := &SBRRemediationReconciler{
+		Gate:     testBoundaryGate(GinkgoT(), fixture.config.Namespace, k8sClient, SBRRemediationFinalizer),
 		Client:   k8sClient,
 		Scheme:   k8sClient.Scheme(),
 		Recorder: record.NewFakeRecorder(64),

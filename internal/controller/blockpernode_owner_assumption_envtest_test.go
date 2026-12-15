@@ -97,6 +97,7 @@ var _ = Describe("BlockPerNode release and access: assumed ownership", func() {
 		clientset, err := kubernetes.NewForConfig(wrapped)
 		Expect(err).NotTo(HaveOccurred())
 		r := &SBRRemediationReconciler{
+			Gate:     testBoundaryGate(GinkgoT(), fixture.config.Namespace, controlledClient, SBRRemediationFinalizer),
 			Client:   controlledClient,
 			Scheme:   k8sClient.Scheme(),
 			Recorder: recorder,
@@ -400,6 +401,7 @@ var _ = Describe("BlockPerNode release and access: assumed ownership", func() {
 			eventsClientset, err := kubernetes.NewForConfig(cfg)
 			Expect(err).NotTo(HaveOccurred())
 			peer := &SBRRemediationReconciler{
+				Gate:     testBoundaryGate(GinkgoT(), claimFixture.config.Namespace, k8sClient, SBRRemediationFinalizer),
 				Client:   k8sClient,
 				Scheme:   k8sClient.Scheme(),
 				Recorder: cleanupEventRecorderOnClientset(eventsClientset),
