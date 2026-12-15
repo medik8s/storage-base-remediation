@@ -177,6 +177,7 @@ Use the default deployment for gate-only tests:
 
 ```bash
 make deploy IMG="$OPERATOR_IMG" AGENT_IMG="$AGENT_IMG"
+export SBR_BOUNDARY_MAINTENANCE_APPROVED=true
 make test-e2e LABEL_FILTER='authorization-boundary && boundary-shared'
 ```
 
@@ -282,6 +283,7 @@ The target must contain no application pods or application volume attachments.
 ```bash
 export SBR_BOUNDARY_TARGET_NODE=<reserved-target>
 export SBR_BOUNDARY_PEER_NODE=<reserved-peer>
+export SBR_BOUNDARY_MAINTENANCE_APPROVED=true
 make test-e2e LABEL_FILTER='authorization-boundary && boundary-block-per-node'
 ```
 
@@ -290,6 +292,11 @@ The case uses a test-owned trusted namespace for its request.
 It checks acceptance, restrictions, normal release, and scheduler recovery.
 Keep the config and peer available until request release completes.
 A failed release requires node-operator review before another disruptive test.
+The approval variable is test-only.
+Set it only after the administrator confirms isolation or pauses affected NHC checks during the approved window.
+Persisted shared-mode negative cases also require the reserved target worker.
+The additional admission cases use fake node names.
+The boundary suite uses request-first cleanup instead of the older suite's manual Node recovery.
 Live verification of repeated deployment, certificate interruption, and both runtime modes remains required.
 
 ## Contributing

@@ -1560,7 +1560,7 @@ func suiteSetup(prefix string) (*utils.TestNamespace, error) {
 	testNamespace, err := testClients.CreateTestNamespace(namespace)
 	Expect(err).NotTo(HaveOccurred(), "Failed to create test namespace")
 
-	if !utils.SkipCertManagerInstall() {
+	if !boundaryScopedRun() && !utils.SkipCertManagerInstall() {
 		By("checking if cert manager is installed already")
 		utils.SetCertManagerAlreadyInstalled(utils.IsCertManagerCRDsInstalled())
 		if !utils.IsCertManagerAlreadyInstalled() {

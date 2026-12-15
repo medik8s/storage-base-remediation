@@ -20,6 +20,8 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"os"
+	"slices"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -59,6 +61,9 @@ func TestE2E(t *testing.T) {
 }
 
 var _ = BeforeSuite(func() {
+	if boundaryScopedRun() && os.Getenv("SBR_BOUNDARY_MAINTENANCE_APPROVED") != "true" {
+		Skip("Boundary runs require explicit approval for an isolated cluster or a maintenance window.")
+	}
 	utils.SetLogger(GinkgoWriter)
 	Expect(checkClusterConnection()).To(Succeed(), "Kubernetes cluster connection required")
 
@@ -91,15 +96,23 @@ var _ = BeforeSuite(func() {
 
 	// Clean up any leftover artifacts from previous test runs
 	By("Cleaning up previous test attempts")
-	cleanupTestArtifacts(testNamespace)
-	Expect(utils.WaitForNodesReady(testNamespace, "10m", "30s", true)).To(Succeed(), "expected all nodes to be Ready")
+	if !boundaryScopedRun() {
+		cleanupTestArtifacts(testNamespace)
+		Expect(utils.WaitForNodesReady(testNamespace, "10m", "30s", true)).To(Succeed(), "expected all nodes to be Ready")
+	}
 	cleanupStorageBasedRemediationConfigs(testNamespace)
 
 	By("Complete: Cleaning up previous test attempts")
 })
 
 var _ = AfterSuite(func() {
-	utils.UninstallCertManager()
+	if boundaryRecoveryFailed {
+		GinkgoWriter.Println("Boundary recovery failed. Preserve the test resources for node-operator review.")
+		return
+	}
+	if !boundaryScopedRun() {
+		utils.UninstallCertManager()
+	}
 
 	By("cleaning up e2e test namespace")
 	if testNamespace != nil {
@@ -111,9 +124,16 @@ var _ = AfterSuite(func() {
 })
 
 var _ = BeforeEach(func() {
+	if boundaryRecoveryFailed {
+		Skip("A boundary release failed. Stop disruptive tests until a node operator reviews the reserved worker.")
+	}
 })
 
 var _ = AfterEach(func() {
+	// Boundary cases own their request-first cleanup and must not use manual Node recovery.
+	if boundaryRecoveryFailed || slices.Contains(CurrentSpecReport().Labels(), "authorization-boundary") {
+		return
+	}
 	createReportAndCleanUp()
 
 	// Clean up SBRCs BEFORE checking node readiness
