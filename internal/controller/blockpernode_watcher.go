@@ -457,6 +457,21 @@ func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx cont
 	for _, node := range nodes.Items {
 		owner, err := blockpernode.DecodeOwner(node.Annotations[blockpernode.OwnerAnnotation])
 		owned := err == nil && owner.NodeUID == node.UID && owner.ConfigUID == config.UID
+		if owned && owner.Phase == blockpernode.Active && !selected[node.UID] {
+			// This configuration actively assigned the Node, and the
+			// selection no longer matches: the Node's labels changed, or the
+			// configuration's node selector did. The Node cannot receive the
+			// target-relative warnings below, because it has already left
+			// targets, so this warning is the only signal: without it the
+			// assignment retires silently and new claims hold with no trace
+			// of why. The write-side dedup turns this into one Event per
+			// transition the same way it does for the probe warnings.
+			// (Found in a verified live incident: platform-driven label
+			// stripping produced no Event at all, and the deselection was
+			// discovered only from agent-side claim holds.)
+			result.warn("TargetNodeDeselected", "Target Node "+node.Name,
+				"the Node carries an active assignment from this configuration but is no longer selected by it; verify the Node's labels and the configuration's node selector")
+		}
 		if !owned {
 			owner = blockpernode.ConfigurationOwner{NodeUID: node.UID}
 		}

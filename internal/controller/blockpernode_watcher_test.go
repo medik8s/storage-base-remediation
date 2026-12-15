@@ -1538,3 +1538,104 @@ func TestReadinessMissingOrFailedEventReadCannotEstablishReady(t *testing.T) {
 		}
 	}
 }
+
+// A Node with an active assignment that stops matching the configuration
+// selector must produce a TargetNodeDeselected Event before its assignment
+// retires, instead of leaving the cluster silently. The Event is deduplicated
+// per transition and stays silent for released assignments or foreign owners.
+func TestDeselectedActiveAssignmentWarnsOnce(t *testing.T) {
+	ctx := context.Background()
+	mustGet := func(r *StorageBasedRemediationConfigReconciler, object client.Object) {
+		t.Helper()
+		if err := r.Get(ctx, client.ObjectKeyFromObject(object), object); err != nil {
+			t.Fatal(err)
+		}
+	}
+	drainDeselected := func(recorder *record.FakeRecorder) []string {
+		var seen []string
+		for {
+			select {
+			case got := <-recorder.Events:
+				if strings.Contains(got, "TargetNodeDeselected") {
+					seen = append(seen, got)
+				}
+			default:
+				return seen
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		// phase of the recorded owner annotation; Active reproduces the
+		// live label-stripping incident, Released is an already-retired
+		// assignment, foreign means another configuration owns the Node.
+		phase   string
+		foreign bool
+		want    bool
+	}{
+		{name: "active assignment warns when deselected", phase: blockpernode.Active, want: true},
+		{name: "released assignment stays silent", phase: blockpernode.Released},
+		{name: "foreign owner stays silent", phase: blockpernode.Active, foreign: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := watcherConfig()
+			config.Spec.NodeSelector = map[string]string{"selected": "true"}
+			node := watcherNode("a")
+			node.Labels["selected"] = "true"
+			ownerFor(config, &node, "group")
+			if tc.foreign || tc.phase != blockpernode.Active {
+				owner := blockpernode.ConfigurationOwner{Version: 1, NodeUID: node.UID, OwnershipGeneration: "generation", Phase: tc.phase}
+				if tc.foreign {
+					owner.ConfigUID = "another-config"
+				} else {
+					owner.ConfigUID = config.UID
+				}
+				value, _ := json.Marshal(owner)
+				node.Annotations[blockpernode.OwnerAnnotation] = string(value)
+			}
+			r := watcherReconciler(config, &node)
+			recorder := record.NewFakeRecorder(20)
+			r.Recorder = recorder
+
+			// Strip the selector label, exactly like the platform-driven
+			// label change observed live, then reconcile.
+			mustGet(r, &node)
+			node.Labels["selected"] = "false"
+			if err := r.Update(ctx, &node); err != nil {
+				t.Fatal(err)
+			}
+			mustGet(r, config)
+			if _, err := r.reconcileBlockPerNode(ctx, config, "image"); err != nil {
+				t.Fatal(err)
+			}
+			seen := drainDeselected(recorder)
+			if tc.want && len(seen) != 1 {
+				t.Fatalf("deselection Events=%d (%v); want exactly one TargetNodeDeselected", len(seen), seen)
+			}
+			if tc.want && (!strings.HasPrefix(seen[0], "Warning TargetNodeDeselected Target Node a: ") || !strings.Contains(seen[0], "no longer selected")) {
+				t.Fatalf("unexpected Event %q", seen[0])
+			}
+			if !tc.want && len(seen) != 0 {
+				t.Fatalf("unexpected deselection Event %v", seen)
+			}
+
+			// The rerun must not repeat the Event: the transition already
+			// happened, and by now the assignment has retired.
+			mustGet(r, config)
+			if _, err := r.reconcileBlockPerNode(ctx, config, "image"); err != nil {
+				t.Fatal(err)
+			}
+			if again := drainDeselected(recorder); len(again) != 0 {
+				t.Fatalf("rerun repeated the transition Event: %v", again)
+			}
+			mustGet(r, &node)
+			owner, err := blockpernode.DecodeOwner(node.Annotations[blockpernode.OwnerAnnotation])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want && owner.Phase != blockpernode.Released {
+				t.Fatalf("deselected assignment did not retire: %+v", owner)
+			}
+		})
+	}
+}

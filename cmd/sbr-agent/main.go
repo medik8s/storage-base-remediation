@@ -660,6 +660,15 @@ type SBRAgent struct {
 	// journalIOMutex.
 	storageHealthySince time.Time
 
+	// lastStorageOutcomeAt is when the last heartbeat verdict was recorded,
+	// healthy or not. A new verdict older than one heartbeat interval plus
+	// the IO timeout reveals a gap nobody observed - a frozen or stalled
+	// host - and the healthy streak restarts, because unobserved time never
+	// counts as healthy storage (design §5.6: recovery restarts after a gap
+	// in fresh observations). Guarded by journalIOMutex. Zero means no
+	// verdict has been recorded yet in this process.
+	lastStorageOutcomeAt time.Time
+
 	// autonomousRebootRecoveryPeriod is how long fresh storage evidence must
 	// stay healthy before the agent releases the boot unit's cordon when no
 	// remediation CR ever claimed the node. Set from the controller-derived
