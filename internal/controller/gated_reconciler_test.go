@@ -22,7 +22,10 @@ import (
 	api "github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
 )
 
-func testBoundaryGate(t testing.TB, root string, c client.Client, finalizer string) *boundary.Gate {
+func testBoundaryGate(t interface {
+	Helper()
+	Fatal(...any)
+}, root string, c client.Client, finalizer string) *boundary.Gate {
 	t.Helper()
 	trust, err := boundary.NewTrust(root)
 	if err != nil {

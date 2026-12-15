@@ -93,6 +93,7 @@ func TestBlockPerNodeConfigurationSharedModeCleanupAPI(t *testing.T) {
 			expected.StorageValidation.StorageClassUID = ""
 
 			reconciler := &StorageBasedRemediationConfigReconciler{Client: c, APIReader: c, Scheme: scheme}
+			reconciler.Gate = testBoundaryGate(t, config.Namespace, c, StorageBasedRemediationConfigFinalizerName)
 			result, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(config)})
 			if err != nil {
 				t.Fatal(err)

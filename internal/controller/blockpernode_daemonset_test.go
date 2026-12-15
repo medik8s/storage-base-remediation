@@ -43,7 +43,7 @@ func TestSharedDaemonSetKeepsStorageAttachments(t *testing.T) {
 			config.Spec.SharedStorageVolumeMode = mode
 			config.Spec.WatchdogPath = "/custom/dev/watchdog4"
 			config.Spec.IOTimeout = &metav1.Duration{Duration: 45 * time.Second}
-			daemon := (&StorageBasedRemediationConfigReconciler{}).buildDaemonSet(config, "example.test/sbr:shared")
+			daemon := (&StorageBasedRemediationConfigReconciler{Gate: testBoundaryGate(t, "sbr-operator-system", nil, StorageBasedRemediationConfigFinalizerName)}).buildDaemonSet(config, "example.test/sbr:shared")
 			container := daemon.Spec.Template.Spec.Containers[0]
 			volumes := map[string]corev1.Volume{}
 			for _, volume := range daemon.Spec.Template.Spec.Volumes {
@@ -139,7 +139,7 @@ func envValue(ds *appsv1.DaemonSet, name string) string {
 }
 
 func TestBlockPerNodeDaemonSetManifest(t *testing.T) {
-	r := &StorageBasedRemediationConfigReconciler{}
+	r := &StorageBasedRemediationConfigReconciler{Gate: testBoundaryGate(t, "sbr-operator-system", nil, StorageBasedRemediationConfigFinalizerName)}
 	config := blockPerNodeDaemonSetConfig()
 	ds := r.buildDaemonSet(config, "agent:test")
 
@@ -226,7 +226,7 @@ func TestBlockPerNodeDaemonSetManifest(t *testing.T) {
 }
 
 func TestBlockPerNodeAgentArgsAndEnv(t *testing.T) {
-	r := &StorageBasedRemediationConfigReconciler{}
+	r := &StorageBasedRemediationConfigReconciler{Gate: testBoundaryGate(t, "sbr-operator-system", nil, StorageBasedRemediationConfigFinalizerName)}
 	config := blockPerNodeDaemonSetConfig()
 	ds := r.buildDaemonSet(config, "agent:test")
 	container := ds.Spec.Template.Spec.Containers[0]
@@ -283,7 +283,7 @@ func TestOtherModesUnchangedByBlockPerNodeDaemonSet(t *testing.T) {
 					SharedStorageVolumeMode: &mode,
 				},
 			}
-			r := &StorageBasedRemediationConfigReconciler{}
+			r := &StorageBasedRemediationConfigReconciler{Gate: testBoundaryGate(t, "sbr-operator-system", nil, StorageBasedRemediationConfigFinalizerName)}
 			ds := r.buildDaemonSet(config, "agent:test")
 
 			if _, ok := ds.Labels[blockpernode.ConfigurationUIDLabel]; ok {
@@ -347,7 +347,7 @@ func TestBlockPerNodeProbeSizeIsNamed(t *testing.T) {
 }
 
 func TestBlockPerNodeDetectOnlyDoesNotArmWatchdog(t *testing.T) {
-	r := &StorageBasedRemediationConfigReconciler{}
+	r := &StorageBasedRemediationConfigReconciler{Gate: testBoundaryGate(t, "sbr-operator-system", nil, StorageBasedRemediationConfigFinalizerName)}
 	config := blockPerNodeDaemonSetConfig()
 	detectOnly := api.DetectOnlyModeEnabled
 	config.Spec.DetectOnlyMode = &detectOnly

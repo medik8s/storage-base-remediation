@@ -99,6 +99,7 @@ func TestSBR0042Identities(t *testing.T) {
 		// with their accounts, through the controller that a deployed
 		// operator runs.
 		configReconciler := &StorageBasedRemediationConfigReconciler{
+			Gate:        testBoundaryGate(t, w.config.Namespace, f.client, StorageBasedRemediationConfigFinalizerName),
 			Client:      f.client,
 			APIReader:   f.client,
 			Scheme:      f.scheme,

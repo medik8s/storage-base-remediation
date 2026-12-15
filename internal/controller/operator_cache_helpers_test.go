@@ -413,7 +413,7 @@ func (f *operatorCacheFixture) seedWorkload(unlabeled bool) *cacheWorkload {
 	if err := f.client.Update(f.ctx, &target); err != nil {
 		f.t.Fatal(err)
 	}
-	r := &StorageBasedRemediationConfigReconciler{Scheme: f.scheme}
+	r := &StorageBasedRemediationConfigReconciler{Scheme: f.scheme, Gate: testBoundaryGate(f.t, "ns", f.client, StorageBasedRemediationConfigFinalizerName)}
 	daemon := r.buildDaemonSet(config, "example.test/sbr:cache")
 	daemon.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(config, api.GroupVersion.WithKind("StorageBasedRemediationConfig"))}
 	f.create(daemon)

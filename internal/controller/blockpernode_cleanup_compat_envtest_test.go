@@ -99,6 +99,7 @@ var _ = Describe("BlockPerNode bounded cleanup: shared modes and manifests", fun
 			defer restoreEnv()
 
 			configReconciler := &StorageBasedRemediationConfigReconciler{
+				Gate:        testBoundaryGate(GinkgoT(), config.Namespace, isolated, StorageBasedRemediationConfigFinalizerName),
 				Client:      isolated,
 				APIReader:   isolated,
 				Scheme:      isolatedScheme,

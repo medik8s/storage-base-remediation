@@ -46,7 +46,7 @@ func blockPerNodeConfig() *medik8sv1alpha1.StorageBasedRemediationConfig {
 // they need no API server, and they fail loudly if a refactor drops a mount and
 // silently turns the install into a no-op in production.
 func TestDaemonSetExposesBootUnitHostPaths(t *testing.T) {
-	r := &StorageBasedRemediationConfigReconciler{}
+	r := &StorageBasedRemediationConfigReconciler{Gate: testBoundaryGate(t, "sbr-operator-system", nil, StorageBasedRemediationConfigFinalizerName)}
 	cfg := blockPerNodeConfig()
 
 	volumes := r.buildVolumes(cfg)
@@ -121,7 +121,7 @@ func TestDaemonSetOmitsHostStateOutsideBlockPerNode(t *testing.T) {
 					SharedStorageVolumeMode: mode,
 				},
 			}
-			r := &StorageBasedRemediationConfigReconciler{}
+			r := &StorageBasedRemediationConfigReconciler{Gate: testBoundaryGate(t, "sbr-operator-system", nil, StorageBasedRemediationConfigFinalizerName)}
 
 			forbidden := []string{"host-state", "host-systemd", "host-usr-local", "host-etc-kubernetes"}
 			for _, v := range r.buildVolumes(cfg) {
@@ -151,7 +151,7 @@ func TestDaemonSetOmitsHostStateOutsideBlockPerNode(t *testing.T) {
 // would catch. The rejoin-release recovery period rides with the journal
 // flag, from the configuration's effective value.
 func TestDaemonSetPassesHostStateFlagsInBlockPerNode(t *testing.T) {
-	r := &StorageBasedRemediationConfigReconciler{}
+	r := &StorageBasedRemediationConfigReconciler{Gate: testBoundaryGate(t, "sbr-operator-system", nil, StorageBasedRemediationConfigFinalizerName)}
 	args := r.buildSBRAgentArgs(blockPerNodeConfig())
 
 	for _, want := range []string{
@@ -176,7 +176,7 @@ func TestSharedAgentAndInitializationJobIOTimeoutFlag(t *testing.T) {
 				SharedStorageVolumeMode: &mode,
 				IOTimeout:               &metav1.Duration{Duration: 45 * time.Second},
 			}}
-			r := &StorageBasedRemediationConfigReconciler{}
+			r := &StorageBasedRemediationConfigReconciler{Gate: testBoundaryGate(t, "sbr-operator-system", nil, StorageBasedRemediationConfigFinalizerName)}
 			arguments := map[string][]string{"agent": r.buildSBRAgentArgs(config)}
 			if mode == medik8sv1alpha1.SharedStorageVolumeModeBlock {
 				job := r.buildBlockInitJob(config, "block-init", "shared-storage")
@@ -198,7 +198,7 @@ func TestSharedAgentAndInitializationJobIOTimeoutFlag(t *testing.T) {
 }
 
 func TestDaemonSetOmitsDisabledBootSettings(t *testing.T) {
-	r := &StorageBasedRemediationConfigReconciler{}
+	r := &StorageBasedRemediationConfigReconciler{Gate: testBoundaryGate(t, "sbr-operator-system", nil, StorageBasedRemediationConfigFinalizerName)}
 	disabled := false
 	for _, enabled := range []*bool{nil, &disabled} {
 		cfg := blockPerNodeConfig()
@@ -220,7 +220,7 @@ func TestDaemonSetOmitsDisabledBootSettings(t *testing.T) {
 // host's /usr/local at /usr/local would shadow it, and copyIfChanged would then
 // copy a file onto itself — a silent no-op that looks like success.
 func TestDaemonSetDoesNotShadowTheSourceBinary(t *testing.T) {
-	r := &StorageBasedRemediationConfigReconciler{}
+	r := &StorageBasedRemediationConfigReconciler{Gate: testBoundaryGate(t, "sbr-operator-system", nil, StorageBasedRemediationConfigFinalizerName)}
 	cfg := blockPerNodeConfig()
 
 	for _, m := range r.buildVolumeMounts(cfg) {
@@ -241,7 +241,7 @@ func TestDaemonSetHostMountsDoNotShadowTheBlockDevice(t *testing.T) {
 			SharedStorageVolumeMode: &blockMode,
 		},
 	}
-	r := &StorageBasedRemediationConfigReconciler{}
+	r := &StorageBasedRemediationConfigReconciler{Gate: testBoundaryGate(t, "sbr-operator-system", nil, StorageBasedRemediationConfigFinalizerName)}
 
 	for _, m := range r.buildVolumeMounts(cfg) {
 		if strings.HasPrefix(agent.SharedStorageBlockDevicePath, m.MountPath+"/") ||
@@ -257,7 +257,7 @@ func TestDaemonSetHostMountsDoNotShadowTheBlockDevice(t *testing.T) {
 // so a side-path mount would give the agent and the boot unit two different
 // views of the same state.
 func TestStateRootKeepsItsRealPath(t *testing.T) {
-	r := &StorageBasedRemediationConfigReconciler{}
+	r := &StorageBasedRemediationConfigReconciler{Gate: testBoundaryGate(t, "sbr-operator-system", nil, StorageBasedRemediationConfigFinalizerName)}
 	cfg := blockPerNodeConfig()
 
 	found := false

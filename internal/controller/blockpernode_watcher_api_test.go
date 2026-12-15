@@ -108,6 +108,7 @@ func TestWatcherReconcileWithAPIDefaultsKeepsStoredTemplate(t *testing.T) {
 	}
 	counted := &watcherWorkloadClient{Client: c}
 	r := &StorageBasedRemediationConfigReconciler{Client: counted, APIReader: c, Scheme: scheme}
+	r.Gate = testBoundaryGate(t, "ns", c, StorageBasedRemediationConfigFinalizerName)
 	reconcile := func() {
 		t.Helper()
 		if err := c.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
@@ -307,6 +308,7 @@ func TestWatcherCleanupPreservesLegacyRecordsWithAPIServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := &StorageBasedRemediationConfigReconciler{Client: c, APIReader: c, Scheme: scheme}
+	r.Gate = testBoundaryGate(t, "ns", c, StorageBasedRemediationConfigFinalizerName)
 	// This configuration predates the mode change on an OpenShift installation.
 	r.isOpenShift = ptr.To(true)
 	if _, err := r.ensureSCCPermissions(ctx, config, config.Namespace, logr.Discard()); err != nil {

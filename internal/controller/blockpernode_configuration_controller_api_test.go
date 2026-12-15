@@ -249,6 +249,7 @@ func TestBlockPerNodeConfigurationControllerAPI(t *testing.T) {
 		ctx := ctrl.LoggerInto(context.Background(), zap.New(zap.WriteTo(logs), zap.UseDevMode(true)))
 		f := &storageAPIFixture{t: t, ctx: ctx, c: c, reader: reader, config: config, logs: logs}
 		f.r = &StorageBasedRemediationConfigReconciler{Client: c, APIReader: reader, Scheme: scheme, Recorder: recorder, isOpenShift: ptr.To(false)}
+		f.r.Gate = testBoundaryGate(t, namespace, c, StorageBasedRemediationConfigFinalizerName)
 		f.create(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})
 		f.class = &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: config.Spec.SharedStorageClass}, Provisioner: "driver.example.test"}
 		f.create(f.class)
@@ -419,6 +420,7 @@ func TestBlockPerNodeConfigurationControllerAPI(t *testing.T) {
 		f.config.Spec.WatchdogPath = "/dev/watchdog8"
 		f.saveSpec()
 		f.r = &StorageBasedRemediationConfigReconciler{Client: c, APIReader: f.reader, Scheme: scheme, isOpenShift: ptr.To(false)}
+		f.r.Gate = testBoundaryGate(t, f.config.Namespace, c, StorageBasedRemediationConfigFinalizerName)
 		f.reconcile()
 		if !reflect.DeepEqual(accepted, f.config.Status.StorageValidation) {
 			t.Fatalf("replacement or restart changed accepted read: %+v", f.config.Status.StorageValidation)
