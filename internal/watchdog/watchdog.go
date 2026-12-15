@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -38,6 +39,7 @@ var (
 	ErrIoctlNotSupported = errors.New("ioctl not supported by watchdog driver")
 	// ErrSysfsNotAvailable indicates that sysfs is not available on this platform
 	ErrSysfsNotAvailable = errors.New("sysfs not available on this platform")
+	emergencyFeeding     atomic.Bool
 )
 
 // Retry configuration constants for watchdog operations
@@ -554,3 +556,7 @@ func (w *Watchdog) Timeout() (time.Duration, error) {
 	// Sysfs also failed
 	return 0, fmt.Errorf("sysfs timeout discovery failed: %w", sysfsErr)
 }
+
+// EmergencyFeeding reports whether this process feeds a watchdog that it opened
+// and could not disarm. That device stays armed when the process exits.
+func EmergencyFeeding() bool { return emergencyFeeding.Load() }

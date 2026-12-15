@@ -1799,6 +1799,7 @@ func (r *StorageBasedRemediationConfigReconciler) buildSBRAgentEnv(
 		// Literal values, not ValueFrom: the watcher controller parses them from
 		// the producer Pod to derive read deadlines and the expiry interval.
 		env = append(env,
+			podUIDEnv(),
 			corev1.EnvVar{
 				Name:  blockpernode.ProbeIntervalEnv,
 				Value: sbrConfig.Spec.GetSBRUpdateInterval().String(),

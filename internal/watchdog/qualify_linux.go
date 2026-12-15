@@ -320,6 +320,7 @@ func emergencyInterval(timeout time.Duration) time.Duration {
 // emergencyFeed keeps an opened descriptor alive when it cannot be disarmed.
 // It pings immediately, never exits, and reports repeated ping failures.
 func emergencyFeed(deps qualifyDeps, fd int, timeout time.Duration, report func(error), stop <-chan struct{}) {
+	emergencyFeeding.Store(true)
 	interval := emergencyInterval(timeout)
 	failures := 0
 	ping := func() {
