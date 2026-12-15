@@ -804,7 +804,7 @@ func TestWatcherRequiresOneConfigurationAcrossNamespaces(t *testing.T) {
 			ctx := context.Background()
 			config, other := watcherConfig(), watcherConfig()
 			config.Finalizers = nil
-			other.Namespace, other.UID = "other", "other-uid"
+			other.Namespace, other.UID = "openshift-workload-availability-other", "other-uid"
 			other.Spec.NodeSelector = map[string]string{"pool": "other"}
 			other.Spec.SharedStorageVolumeMode = &mode
 			node := watcherNode("target")
@@ -1338,7 +1338,7 @@ func TestBlockPerNodeEventHandlerFiltersBeforeLiveList(t *testing.T) {
 		check(before, 1, 1)
 	}
 	other := watcherConfig()
-	other.Namespace, other.UID = "other", "other-uid"
+	other.Namespace, other.UID = "openshift-workload-availability-other", "other-uid"
 	if err := r.Create(ctx, other); err != nil {
 		t.Fatal(err)
 	}

@@ -429,6 +429,9 @@ func (r *StorageBasedRemediationConfigReconciler) ensurePerNodePermissions(ctx c
 }
 
 func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx context.Context, config *api.StorageBasedRemediationConfig, image string) (out ctrl.Result, reconcileErr error) {
+	if r.Gate == nil {
+		return ctrl.Result{}, fmt.Errorf("BlockPerNode configuration requires namespace trust")
+	}
 	checkStorage := sync.OnceValues(func() (*storagev1.StorageClass, error) {
 		return r.checkBlockPerNodeStorage(ctx, config)
 	})
@@ -499,7 +502,7 @@ func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx cont
 		}
 		return requeue, errors.Join(producerErr, r.writeWatcherStatus(ctx, config, result))
 	}
-	active, err := soleBlockPerNodeConfig(ctx, r.liveReader())
+	active, err := soleBlockPerNodeConfig(ctx, r.liveReader(), r.Gate.Trust())
 	if err != nil {
 		result.unavailable = true
 		_ = r.writeWatcherStatus(ctx, config, result)

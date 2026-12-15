@@ -2,8 +2,11 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"strings"
+
+	"github.com/medik8s/common/pkg/boundary"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -21,15 +24,34 @@ import (
 )
 
 // soleBlockPerNodeConfig selects the single configuration for watcher and future agent workloads.
-func soleBlockPerNodeConfig(ctx context.Context, reader client.Reader) (*api.StorageBasedRemediationConfig, error) {
-	var configs api.StorageBasedRemediationConfigList
-	if err := reader.List(ctx, &configs, client.Limit(2)); err != nil {
-		return nil, err
+func soleBlockPerNodeConfig(ctx context.Context, reader client.Reader, trust *boundary.Trust) (*api.StorageBasedRemediationConfig, error) {
+	if trust == nil {
+		return nil, fmt.Errorf("singleton selection requires namespace trust")
 	}
-	if len(configs.Items) != 1 || configs.Continue != "" {
+	var config *api.StorageBasedRemediationConfig
+	token := ""
+	for {
+		var configs api.StorageBasedRemediationConfigList
+		if err := reader.List(ctx, &configs, client.Limit(2), client.Continue(token)); err != nil {
+			return nil, err
+		}
+		for i := range configs.Items {
+			if !trust.IsTrusted(configs.Items[i].Namespace) {
+				continue
+			}
+			if config != nil {
+				return nil, nil
+			}
+			config = &configs.Items[i]
+		}
+		if configs.Continue == "" {
+			break
+		}
+		token = configs.Continue
+	}
+	if config == nil {
 		return nil, nil
 	}
-	config := &configs.Items[0]
 	if !config.Spec.IsBlockPerNodeMode() || config.DeletionTimestamp != nil {
 		return nil, nil
 	}
@@ -38,11 +60,14 @@ func soleBlockPerNodeConfig(ctx context.Context, reader client.Reader) (*api.Sto
 
 func (r *StorageBasedRemediationConfigReconciler) blockPerNodeEvents() handler.EventHandler {
 	enqueue := func(ctx context.Context, queue workqueue.TypedRateLimitingInterface[ctrl.Request], objects ...client.Object) {
+		if r.Gate == nil {
+			return
+		}
 		for _, object := range objects {
 			if !blockPerNodeEventRelevant(object) {
 				continue
 			}
-			config, err := soleBlockPerNodeConfig(ctx, r.liveReader())
+			config, err := soleBlockPerNodeConfig(ctx, r.liveReader(), r.Gate.Trust())
 			if err == nil && config != nil {
 				queue.Add(ctrl.Request{NamespacedName: client.ObjectKeyFromObject(config)})
 			}
