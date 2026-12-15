@@ -59,6 +59,7 @@ func newReleaseTestAgent(t *testing.T, healthyFor time.Duration, objs ...client.
 		Build()
 
 	agent := &SBRAgent{
+		trust:                          testAgentTrust(),
 		nodeName:                       "worker-1",
 		nodeUID:                        "uid-1",
 		k8sClient:                      c,
@@ -162,7 +163,7 @@ func TestReleaseSkipsWhenOutOfServiceIsPresent(t *testing.T) {
 // release to the peer path; the agent must do nothing, ever.
 func TestReleaseSkipsWhenACRClaimsTheNode(t *testing.T) {
 	cr := &v1alpha1.StorageBasedRemediation{
-		ObjectMeta: metav1.ObjectMeta{Name: "worker-1", Namespace: "nhc-namespace"},
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-1", Namespace: "openshift-workload-availability-nhc"},
 	}
 	agent, c := newReleaseTestAgent(t, 2*time.Minute, cordonedRejoinNode(), cr)
 
@@ -272,6 +273,7 @@ func TestReleaseLeavesCordonIntactWhenStatusWriteFails(t *testing.T) {
 		}).
 		Build()
 	agent := &SBRAgent{
+		trust:                          testAgentTrust(),
 		nodeName:                       "worker-1",
 		nodeUID:                        "uid-1",
 		k8sClient:                      c,
@@ -313,6 +315,7 @@ func TestReleaseErrorsWhenCRListFails(t *testing.T) {
 		}).
 		Build()
 	agent := &SBRAgent{
+		trust:                          testAgentTrust(),
 		nodeName:                       "worker-1",
 		nodeUID:                        "uid-1",
 		k8sClient:                      c,
@@ -378,7 +381,7 @@ func TestRejoinCordonHeldObservability(t *testing.T) {
 	// A held node the loop will NOT release (a CR claims it) still reports
 	// held: the alert must fire for waiting nodes, not just releasable ones.
 	cr := &v1alpha1.StorageBasedRemediation{
-		ObjectMeta: metav1.ObjectMeta{Name: "worker-1", Namespace: "nhc"},
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-1", Namespace: "openshift-workload-availability-nhc"},
 	}
 	if err := c.Create(context.Background(), cr); err != nil {
 		t.Fatalf("create CR: %v", err)
@@ -457,6 +460,7 @@ func TestReleaseHoldsWhenHealthInvalidatedMidRelease(t *testing.T) {
 		t.Fatalf("scheme: %v", err)
 	}
 	agent := &SBRAgent{
+		trust:                          testAgentTrust(),
 		nodeName:                       "worker-1",
 		nodeUID:                        "uid-1",
 		autonomousRebootRecoveryPeriod: time.Minute,

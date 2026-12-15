@@ -290,11 +290,10 @@ func (s *SBRAgent) observeRejoinCordon(held bool) {
 	}
 }
 
-// remediationClaimsThisNode reports whether any remediation CR in any
+// remediationClaimsThisNode reports whether any remediation CR in a trusted
 // namespace names this node or carries its UID. CRs created by NHC may live
 // in a namespace other than the agent's own, so this lists cluster-wide
-// rather than reading one well-known object. A match in a foreign namespace
-// still counts: ownership of the release is the CR's wherever the CR lives.
+// rather than reading one well-known object. Untrusted requests cannot hold release.
 //
 // liveUID is the UID of the Node this release attempt just read. It matches
 // CRs even when the startup enrollment read failed and left s.nodeUID empty:
@@ -302,11 +301,17 @@ func (s *SBRAgent) observeRejoinCordon(held bool) {
 // claim prevents a release — the safe direction. It never substitutes for
 // the enrollment UID in the ownership checks above.
 func (s *SBRAgent) remediationClaimsThisNode(ctx context.Context, liveUID string) (bool, error) {
+	if s.trust == nil {
+		return false, fmt.Errorf("rejoin claims require namespace trust")
+	}
 	list := &v1alpha1.StorageBasedRemediationList{}
 	if err := s.k8sClient.List(ctx, list); err != nil {
 		return false, fmt.Errorf("list remediation CRs: %w", err)
 	}
 	for _, cr := range list.Items {
+		if !s.trust.IsTrusted(cr.Namespace) {
+			continue
+		}
 		if cr.Name == s.nodeName {
 			return true, nil
 		}
