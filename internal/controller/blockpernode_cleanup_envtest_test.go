@@ -115,7 +115,7 @@ var _ = Describe("BlockPerNode bounded cleanup: the delayed OOS peer path", func
 			Expect(envClaimLiveRequest(fixture.request).Status.OOSConfirmedAt).NotTo(BeNil())
 		})
 
-		It("confirms OutOfService while the assignment is retiring", func() {
+		It("closes new OutOfService updates while the assignment is retiring", func() {
 			fixture := cleanupSetup(cleanupOptions{acceptedAgo: time.Second, oosDelay: time.Millisecond})
 			envClaimAssign(envClaimLiveNode(fixture.node.Name), fixture.config, blockpernode.Retiring)
 
@@ -123,8 +123,9 @@ var _ = Describe("BlockPerNode bounded cleanup: the delayed OOS peer path", func
 
 			Expect(err).NotTo(HaveOccurred())
 			node := envClaimLiveNode(fixture.node.Name)
-			Expect(cleanupExactTaint(node)).NotTo(BeNil())
-			Expect(envClaimLiveRequest(fixture.request).Status.OOSConfirmedAt).NotTo(BeNil())
+			Expect(cleanupExactTaint(node)).To(BeNil(),
+				"retirement closes new OutOfService updates before release")
+			cleanupRequireNoResult(fixture)
 		})
 
 		It("confirms OutOfService while the assignment names another configuration", func() {
