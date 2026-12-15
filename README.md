@@ -150,6 +150,148 @@ E2E tests run against a deployed operator and verify functionality end-to-end.
 See [E2E Storage Disruption Testing](docs/e2e-storage-disruption.md) for
 prerequisites, how to run the suite.
 
+## Namespace authorization
+
+SBR processes configs and remediations only in trusted namespaces.
+The trusted set contains the operator namespace and common's fixed platform prefix.
+The prefix permits `openshift-workload-availability` and names that start with `openshift-workload-availability-`.
+It does not permit `openshift-workload-availabilityevil`.
+
+The operator obtains its namespace only from `DEPLOYMENT_NAMESPACE`.
+Missing or invalid identity stops startup.
+Generated agents, watchers, and Jobs receive that operator namespace as a literal value.
+Their `POD_NAMESPACE` still identifies their actual namespace.
+Workloads and PVCs follow their config into any trusted namespace.
+Administrators must restrict role grants in every trusted namespace.
+
+Controller gates enforce this rule without admission resources.
+The gates emit `IgnoredUntrustedNamespace` warnings for excluded objects.
+For a terminating excluded object, a gate removes only SBR-owned finalizers.
+Startup preflight reports excluded objects without changing them.
+Both CR kinds remain visible across namespaces.
+
+## Admission development installation
+
+The default deployment and OLM bundle contain no admission resources.
+Use the default deployment for gate-only tests:
+
+```bash
+make deploy IMG="$OPERATOR_IMG" AGENT_IMG="$AGENT_IMG"
+make test-e2e LABEL_FILTER='authorization-boundary && boundary-shared'
+```
+
+The isolated overlay adds admission feedback.
+Config admission uses `failurePolicy=Fail`.
+Remediation admission uses `failurePolicy=Ignore`.
+The remediation gate still enforces authorization when its webhook is unavailable.
+
+Before this target, create a valid trusted config on the gate-only installation.
+Use storage that supports the selected mode.
+Wait for its agents to become Ready.
+The target requires those agents to check the substituted image and successful startup.
+
+```bash
+make deploy-webhook IMG="$OPERATOR_IMG" AGENT_IMG="$AGENT_IMG"
+make deploy-webhook IMG="$OPERATOR_IMG" AGENT_IMG="$AGENT_IMG"
+make test-e2e LABEL_FILTER='authorization-boundary && boundary-shared'
+```
+
+The target validates installed certificates before it changes their Secret.
+It substitutes the agent image before it separates admission resources.
+It checks the applied image, rollout, ready endpoints, and both TLS responses.
+It registers admission last, after it checks the agent rollout.
+It reuses valid certificate bytes on repeated deployments.
+It can recover a missing Secret `ca.crt` only from one verified signing CA.
+It preserves matching installed dual-CA bundles.
+Different installed bundles require the manual procedure below.
+
+An interrupted first installation can reuse its valid Secret.
+If no agent config exists, the target stops before admission registration.
+Create a valid trusted config on the running operator.
+Repeat the target.
+Never register the Fail-policy webhook with an empty CA bundle.
+
+### Certificate rotation and recovery
+
+Run certificate procedures only with administrator approval.
+Save the installed Secret and both admission CA bundles securely.
+Keep config policy `Fail` and remediation policy `Ignore` throughout each procedure.
+
+For a planned rotation, require a valid old certificate, matching key, valid CA chain, and working config admission.
+
+1. Generate a replacement certificate, key, and CA.
+2. Add the old and new CAs to both installed bundles.
+3. Check config admission through the old serving certificate.
+4. Replace the Secret with the new `tls.crt`, `tls.key`, and `ca.crt`.
+5. Restart `sbr-operator-controller-manager`.
+6. Wait until every endpoint serves the new certificate.
+7. Check config admission through the new certificate.
+8. Remove the old CA only after every old endpoint disappears.
+
+Use explicit generator inputs in a system temporary directory:
+
+```bash
+cert_dir=$(mktemp -d "${TMPDIR:-/tmp}/sbr-webhook-certs.XXXXXX")
+env USE_LETSENCRYPT=false \
+  NAMESPACE=sbr-operator-system \
+  WEBHOOK_DOMAIN=sbr-operator-webhook-service.sbr-operator-system.svc \
+  CERT_DIR="$cert_dir" \
+  bash scripts/generate-webhook-certs.sh
+```
+
+These process inputs override inherited generator settings.
+Check certificate dates, Service DNS names, the matching key, and the CA signature.
+Keep temporary key files private.
+Remove the temporary directory after secure installation and verification.
+
+For an expired or incomplete installed certificate, ordinary deployment stops before Secret or admission changes.
+The old-certificate admission check is expected to fail.
+Do not require that failed check to pass before administrator-approved replacement.
+
+1. Save the available Secret data and CA bundles securely.
+2. Generate a complete replacement with the explicit inputs above.
+3. Add its CA to both installed bundles.
+4. Retain any available old CA while old endpoints remain.
+5. Replace the Secret with the complete replacement.
+6. Restart the Deployment.
+7. Wait until every endpoint serves the replacement.
+8. Check config admission through the replacement.
+9. Remove the old CA only after every old endpoint disappears.
+
+After an interrupted planned rotation, retain both CAs.
+Check both certificate chains against the installed Secret.
+Restart the Deployment while both CAs remain trusted.
+Complete the rollout before removing either CA.
+After interrupted failed-admission recovery, resume replacement without requiring a valid old certificate.
+
+Rollback requires a valid saved certificate, matching key, and matching CA.
+Restore that Secret while both CAs remain trusted.
+Restart the Deployment.
+Wait until every endpoint serves the saved certificate.
+Restore the saved bundles last.
+If no valid saved Secret exists, complete replacement recovery instead.
+Never delete the active config webhook or change its policy to bypass a certificate failure.
+
+### BlockPerNode authorization tests
+
+Use an isolated cluster or an approved maintenance window.
+Pause affected NHC checks.
+Reserve two disposable workers with functioning probes.
+The target must contain no application pods or application volume attachments.
+
+```bash
+export SBR_BOUNDARY_TARGET_NODE=<reserved-target>
+export SBR_BOUNDARY_PEER_NODE=<reserved-peer>
+make test-e2e LABEL_FILTER='authorization-boundary && boundary-block-per-node'
+```
+
+Repeat this run on the gate-only installation and the webhook overlay.
+The case uses a test-owned trusted namespace for its request.
+It checks acceptance, restrictions, normal release, and scheduler recovery.
+Keep the config and peer available until request release completes.
+A failed release requires node-operator review before another disruptive test.
+Live verification of repeated deployment, certificate interruption, and both runtime modes remains required.
+
 ## Contributing
 
 1. Follow Go best practices and project coding standards

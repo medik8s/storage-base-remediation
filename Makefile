@@ -581,6 +581,11 @@ deploy: manifests kustomize envsubst ## Deploy controller to the K8s cluster spe
 	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
 	$(KUSTOMIZE) build config/default | $(ENVSUBST) | $(KUBECTL) apply -f -
 
+.PHONY: deploy-webhook
+deploy-webhook: manifests kustomize envsubst ## Deploy the isolated admission overlay after TLS and agent checks.
+	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
+	KUSTOMIZE="$(KUSTOMIZE)" KUBECTL="$(KUBECTL)" ENVSUBST="$(ENVSUBST)" AGENT_IMG="$(AGENT_IMG)" bash scripts/deploy-webhook.sh
+
 .PHONY: undeploy
 undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
 	$(KUSTOMIZE) build config/default | $(KUBECTL) delete --ignore-not-found=$(ignore-not-found) -f -
