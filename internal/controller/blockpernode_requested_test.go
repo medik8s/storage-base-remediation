@@ -496,11 +496,11 @@ var _ = Describe("BlockPerNode requested reboot: live permission", func() {
 
 	It("selects the oldest request across namespaces; equal timestamps select the smallest UID", func() {
 		older := requestedSpecState()
-		olderNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "other-ns"}}
+		olderNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "openshift-workload-availability-older"}}
 		Expect(older.client.Create(context.Background(), olderNS)).To(Succeed())
 		olderCR := &medik8sv1alpha1.StorageBasedRemediation{
 			ObjectMeta: metav1.ObjectMeta{
-				Name: claimNodeName, Namespace: "other-ns", UID: "older-cr-uid",
+				Name: claimNodeName, Namespace: "openshift-workload-availability-older", UID: "older-cr-uid",
 				Finalizers:        []string{SBRRemediationFinalizer},
 				CreationTimestamp: metav1.NewTime(time.Now().Add(-time.Hour)),
 			},
@@ -522,12 +522,12 @@ var _ = Describe("BlockPerNode requested reboot: live permission", func() {
 
 	It("a queued request records no original while the older deleting request exists", func() {
 		env := requestedSpecState()
-		olderNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "release-ns"}}
+		olderNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "openshift-workload-availability-releasing"}}
 		Expect(env.client.Create(context.Background(), olderNS)).To(Succeed())
 		now := metav1.Now()
 		deleting := &medik8sv1alpha1.StorageBasedRemediation{
 			ObjectMeta: metav1.ObjectMeta{
-				Name: claimNodeName, Namespace: "release-ns", UID: "deleting-older-uid",
+				Name: claimNodeName, Namespace: "openshift-workload-availability-releasing", UID: "deleting-older-uid",
 				Finalizers:        []string{SBRRemediationFinalizer},
 				CreationTimestamp: metav1.NewTime(time.Now().Add(-2 * time.Hour)),
 				DeletionTimestamp: &now,

@@ -89,7 +89,7 @@ func TestProducerEntryBlocksConflictingConfigurationsAndIncompleteInventory(t *t
 			switch scenario {
 			case "conflicting configuration":
 				other := watcherConfig()
-				other.Namespace, other.UID = "other", "other-config"
+				other.Namespace, other.UID = "openshift-workload-availability-other", "other-config"
 				objects = append(objects, other)
 			case "incomplete inventory":
 				config.Status.Retirement = &api.RetirementStatus{Phase: blockpernode.Retiring, InventoryComplete: false}
