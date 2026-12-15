@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -40,6 +41,10 @@ import (
 // failure.
 type failingClient struct {
 	client.Client
+}
+
+func (failingClient) List(context.Context, client.ObjectList, ...client.ListOption) error {
+	return fmt.Errorf("API unavailable")
 }
 
 func (failingClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
@@ -181,6 +186,7 @@ func TestExecuteSelfFencingRefusedWhenBudgetExhausted(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := record.NewFakeRecorder(8)
 			agent := &SBRAgent{
+				trust:          testAgentTrust(),
 				nodeName:       "worker-1",
 				recorder:       rec,
 				rebootMethod:   RebootMethodNone,
@@ -423,6 +429,7 @@ func TestHandleWatchdogTickSBRUnhealthyPetsWhenBudgetSpentAndLookupFails(t *test
 			rec := record.NewFakeRecorder(8)
 			wd := mocks.NewMockWatchdog("/dev/null")
 			agent := &SBRAgent{
+				trust:          testAgentTrust(),
 				nodeName:       "worker-1",
 				recorder:       rec,
 				recorderObject: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-1"}},

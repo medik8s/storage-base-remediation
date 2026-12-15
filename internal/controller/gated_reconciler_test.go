@@ -141,3 +141,48 @@ func TestConfigBoundaryFinalizerConflict(t *testing.T) {
 		t.Fatal("gate emitted no warning")
 	}
 }
+
+func TestRemediationBoundaryKeys(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := api.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	gate := testBoundaryGate(t, "sbr-operator-system", c, SBRRemediationFinalizer)
+	next := &SBRRemediationReconciler{Gate: gate}
+	r := &GatedRemediationReconciler{Gate: gate, Reader: c, Next: next}
+	ctx := context.Background()
+	for _, key := range []types.NamespacedName{{}, {Name: "node"}, {Namespace: "tenant"}} {
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err == nil {
+			t.Fatalf("accepted invalid shared key: %v", key)
+		}
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant", Name: "own-node"}}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	obj := &api.StorageBasedRemediation{ObjectMeta: metav1.ObjectMeta{Namespace: req.Namespace, Name: req.Name}}
+	if err := c.Create(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	next.SetOwnNodeInfo(1, req.Name)
+	for _, bpn := range []bool{false, true} {
+		next.blockPerNode = bpn
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A valid orphan key reaches the existing Node reader, not the CR reader.
+	injected := errors.New("orphan node read")
+	next.apiReader = boundaryReadError{err: injected}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "node"}}); !errors.Is(err, injected) {
+		t.Fatalf("orphan path did not reach its Node read: %v", err)
+	}
+	r.Gate = nil
+	if _, err := r.Reconcile(ctx, req); err == nil {
+		t.Fatal("missing remediation gate permitted work")
+	}
+	if err := (&SBRRemediationReconciler{}).SetupWithManager(nil, ""); err == nil {
+		t.Fatal("registered remediation without a gate")
+	}
+}

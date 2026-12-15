@@ -44,7 +44,8 @@ func heartbeatStallAgent(t *testing.T, remediation bool) *SBRAgent {
 		})
 	}
 	return &SBRAgent{
-		ctx: context.Background(), nodeName: "worker-3", controllerNamespace: "test-ns",
+		trust: testAgentTrustFor("test-ns"),
+		ctx:   context.Background(), nodeName: "worker-3", controllerNamespace: "test-ns",
 		k8sClient: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build(),
 		recorder:  record.NewFakeRecorder(10), recorderObject: &corev1.Node{},
 		heartbeatInterval: time.Second, lastHeartbeatTime: time.Now().Add(-time.Minute),

@@ -35,6 +35,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/zapr"
+	"github.com/medik8s/common/pkg/boundary"
 	"github.com/medik8s/common/pkg/nodestate"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -45,7 +46,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
@@ -66,6 +66,7 @@ import (
 	"github.com/medik8s/storage-based-remediation/v5/internal/mocks"
 	"github.com/medik8s/storage-based-remediation/v5/internal/retry"
 	"github.com/medik8s/storage-based-remediation/v5/internal/sbdprotocol"
+	"github.com/medik8s/storage-based-remediation/v5/internal/utils"
 	"github.com/medik8s/storage-based-remediation/v5/internal/version"
 	"github.com/medik8s/storage-based-remediation/v5/internal/watchdog"
 )
@@ -561,6 +562,7 @@ func generateFenceDevicePath(heartbeatDevicePath string) string {
 
 // SBRAgent represents the main SBR agent with self-fencing capabilities
 type SBRAgent struct {
+	trust               *boundary.Trust
 	recorderObject      runtime.Object
 	recorder            record.EventRecorder
 	watchdog            mocks.WatchdogInterface
@@ -798,6 +800,7 @@ func (s *SBRAgent) slotOffset(nodeID uint16) int64 {
 // NewSBRAgentWithWatchdog creates a new SBR agent with a provided watchdog interface.
 // When detectOnlyMode is true, the watchdog is not used for remediation (e.g. pass a no-op mock to disarm).
 func NewSBRAgentWithWatchdog(
+	trust *boundary.Trust,
 	wd mocks.WatchdogInterface,
 	heartbeatDevicePath, nodeName, clusterName string,
 	nodeID uint16,
@@ -813,6 +816,9 @@ func NewSBRAgentWithWatchdog(
 	controllerNamespace string,
 	detectOnlyMode bool,
 ) (*SBRAgent, error) {
+	if trust == nil {
+		return nil, fmt.Errorf("agent requires namespace trust")
+	}
 	// Input validation
 	if wd == nil {
 		return nil, fmt.Errorf("watchdog interface cannot be nil")
@@ -873,6 +879,7 @@ func NewSBRAgentWithWatchdog(
 	}
 
 	sbrAgent := &SBRAgent{
+		trust:               trust,
 		watchdog:            wd,
 		heartbeatDevicePath: heartbeatDevicePath,
 		fenceDevicePath:     fenceDevicePath,
@@ -1400,21 +1407,35 @@ func (s *SBRAgent) heartbeatStalled() bool {
 
 // remediationExistsForThisNode checks if a StorageBasedRemediation CR exists for this node.
 // Uses a short timeout to avoid blocking the watchdog loop. Returns (true, nil) if the CR
-// exists, (false, nil) if it does not (IsNotFound), and (false, err) on API errors or timeout.
+// exists in a trusted namespace, (false, nil) after a complete search finds none,
+// and (false, err) on API errors or timeout.
 // Used when SBR is unhealthy: if we have API access and no CR exists, we pet the watchdog
 // and let NHC decide (e.g. too many nodes down); only skip petting when CR exists or no API access.
 func (s *SBRAgent) remediationExistsForThisNode() (bool, error) {
+	if s.trust == nil {
+		return false, fmt.Errorf("remediation search requires namespace trust")
+	}
 	checkCtx, cancel := context.WithTimeout(s.ctx, RemediationCheckTimeout)
 	defer cancel()
-	remediation := &v1alpha1.StorageBasedRemediation{}
-	err := s.k8sClient.Get(checkCtx, client.ObjectKey{Namespace: s.controllerNamespace, Name: s.nodeName}, remediation)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
+	token := ""
+	for {
+		var page v1alpha1.StorageBasedRemediationList
+		if err := s.k8sClient.List(checkCtx, &page, client.Limit(500), client.Continue(token)); err != nil {
+			return false, err
+		}
+		if err := checkCtx.Err(); err != nil {
+			return false, err
+		}
+		for _, request := range page.Items {
+			if s.trust.IsTrusted(request.Namespace) && request.Name == s.nodeName {
+				return true, nil
+			}
+		}
+		if page.Continue == "" {
 			return false, nil
 		}
-		return false, err
+		token = page.Continue
 	}
-	return true, nil
 }
 
 func (s *SBRAgent) getNextHeartbeatSequence() uint64 {
@@ -3068,8 +3089,14 @@ func (s *SBRAgent) getScheme() *runtime.Scheme {
 
 // addSBRRemediationController adds the StorageBasedRemediation controller to the controller manager
 func (s *SBRAgent) addSBRRemediationController() error {
+	gate, err := setupRemediationBoundary(s.controllerManager, s.trust)
+	if err != nil {
+		return err
+	}
+	runRemediationPreflight(s.controllerManager, s.trust)
 	// Create StorageBasedRemediation reconciler
 	reconciler := &controller.SBRRemediationReconciler{
+		Gate:     gate,
 		Client:   s.controllerManager.GetClient(),
 		Scheme:   s.controllerManager.GetScheme(),
 		Recorder: s.controllerManager.GetEventRecorderFor("sbr-agent-remediation"),
@@ -3252,6 +3279,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	trust, err := utils.NewBoundaryTrustFromEnv()
+	if err != nil {
+		logger.Error(err, "unable to configure namespace boundary")
+		os.Exit(1)
+	}
+
 	// Handle --init mode: initialize devices and exit immediately.
 	// Auto-detects filesystem mode (directory) vs block mode (file/device).
 	// This runs before any Kubernetes client setup, watchdog, or agent logic.
@@ -3375,6 +3408,7 @@ func main() {
 			blockCancel()
 		}()
 		err := runBlockPerNodeMode(
+			trust,
 			blockCtx,
 			nil,
 			*sbrDevice,
@@ -3505,6 +3539,7 @@ func main() {
 		"petInterval", derivedPetInterval)
 
 	sbrAgent, err := NewSBRAgentWithWatchdog(
+		trust,
 		wd,
 		*sbrDevice,
 		nodeNameValue,

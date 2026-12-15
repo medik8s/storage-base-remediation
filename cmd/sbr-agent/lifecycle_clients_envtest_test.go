@@ -204,7 +204,7 @@ var _ = Describe("BlockPerNode release and access: lifecycle clients", func() {
 		// The real peer manager started the way the agent starts it.
 		managerCtx, cancelManager := context.WithCancel(ctx)
 		defer cancelManager()
-		_, err = startBlockPerNodePeerManager(managerCtx, cfg, 1,
+		_, err = startBlockPerNodePeerManager(testAgentTrustFor(namespace), managerCtx, cfg, 1,
 			"test-node", config.Name, namespace, logr.Discard())
 		Expect(err).NotTo(HaveOccurred())
 
@@ -333,7 +333,7 @@ var _ = Describe("BlockPerNode release and access: lifecycle clients", func() {
 		lifecycleListBoth(direct, namespace)
 
 		By("the manager from initializeControllerManager, through getScheme()")
-		agent := &SBRAgent{restConfig: lifecycleAuditedConfig(cfg), nodeName: "lifecycle-node"}
+		agent := &SBRAgent{trust: testAgentTrustFor(namespace), restConfig: lifecycleAuditedConfig(cfg), nodeName: "lifecycle-node"}
 		Expect(agent.initializeControllerManager()).To(Succeed())
 		lifecycleListBoth(agent.controllerManager.GetAPIReader(), namespace)
 

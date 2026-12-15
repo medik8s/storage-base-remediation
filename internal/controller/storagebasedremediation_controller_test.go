@@ -922,6 +922,7 @@ var _ = Describe("StorageBasedRemediation Controller", func() {
 
 			reconciler := &SBRRemediationReconciler{
 				Client:   mgr.GetClient(),
+				Gate:     testBoundaryGate(GinkgoT(), "default", mgr.GetClient(), SBRRemediationFinalizer),
 				Scheme:   mgr.GetScheme(),
 				Recorder: mgr.GetEventRecorderFor("test-controller"),
 			}

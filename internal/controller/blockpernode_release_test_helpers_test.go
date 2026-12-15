@@ -123,6 +123,7 @@ func startReleaseScope() *releaseScope {
 		case "cfg":
 			scope.configNS = namespace.Name
 		case "req":
+			namespace.Name = "openshift-workload-availability-" + namespace.Name
 			scope.requestNS = namespace.Name
 		case "work":
 			scope.workloadNS = namespace.Name
@@ -400,6 +401,7 @@ func (s *releaseScope) startManagerWithConfig(base *rest.Config, controlled bool
 			Retry: noderestrictions.Retry{Attempts: 3, Delay: 10 * time.Millisecond, CallTimeout: 10 * time.Second},
 		})
 	}
+	harness.reconciler.Gate = testBoundaryGate(GinkgoT(), s.configNS, mgr.GetClient(), SBRRemediationFinalizer)
 	Expect(harness.reconciler.SetupWithManager(mgr, releaseName("controller"))).To(Succeed())
 
 	managerCtx, cancel := context.WithCancel(s.ctx)

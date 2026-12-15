@@ -68,24 +68,21 @@ const (
 	nonExistentWatchdogPath = "/non/existent/watchdog"
 )
 
-// failingRemediationGetClient wraps a client.Client and returns a fixed error for Get
-// when the object is StorageBasedRemediation and the key matches the given namespace/name.
+// failingRemediationGetClient returns a fixed error for remediation list operations.
 // Used to simulate API unreachable in tests.
 type failingRemediationGetClient struct {
-	delegate      client.Client
-	failNamespace string
-	failName      string
-	err           error
+	delegate client.Client
+	err      error
 }
 
 func (c *failingRemediationGetClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-	if _, ok := obj.(*medik8sv1alpha1.StorageBasedRemediation); ok && key.Namespace == c.failNamespace && key.Name == c.failName {
-		return c.err
-	}
 	return c.delegate.Get(ctx, key, obj, opts...)
 }
 
 func (c *failingRemediationGetClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*medik8sv1alpha1.StorageBasedRemediationList); ok {
+		return c.err
+	}
 	return c.delegate.List(ctx, list, opts...)
 }
 
@@ -170,7 +167,7 @@ func createTestSBRAgentWithFileLocking(t *testing.T, nodeName string, metricsPor
 		t.Fatalf("Failed to create test SBR fence device: %v", err)
 	}
 
-	agent, err := NewSBRAgentWithWatchdog(mockWatchdog, sbrPath, nodeName, "test-cluster", 1,
+	agent, err := NewSBRAgentWithWatchdog(testAgentTrust(), mockWatchdog, sbrPath, nodeName, "test-cluster", 1,
 		1*time.Second, 1*time.Second, 1*time.Second, 1*time.Second, 30, "panic", metricsPort,
 		10*time.Minute, fileLockingEnabled, 2*time.Second,
 		testutils.NewFakeClient(t), &rest.Config{}, createManagerPrefix(), false)
@@ -206,7 +203,7 @@ func TestWatchdogClosedWhenShutdownSignalReceived(t *testing.T) {
 	if err := os.WriteFile(fencePath, make([]byte, 1024*1024), 0644); err != nil {
 		t.Fatalf("Failed to create test SBR fence device: %v", err)
 	}
-	agent, err := NewSBRAgentWithWatchdog(mockWatchdog, sbrPath, "test-node", "test-cluster", 1,
+	agent, err := NewSBRAgentWithWatchdog(testAgentTrust(), mockWatchdog, sbrPath, "test-node", "test-cluster", 1,
 		1*time.Second, 1*time.Second, 1*time.Second, 1*time.Second, 30, "panic", 555,
 		10*time.Minute, true, 2*time.Second,
 		testutils.NewFakeClient(t), &rest.Config{}, createManagerPrefix(), false)
@@ -549,7 +546,7 @@ func TestSBRAgent_NewSBRAgent(t *testing.T) {
 
 	// Test invalid configurations
 	invalidWatchdog := mocks.NewMockWatchdog("")
-	_, err := NewSBRAgentWithWatchdog(invalidWatchdog, "/dev/invalid-sbr", "", "test-cluster", 0, 0, 0, 0, 0, 0,
+	_, err := NewSBRAgentWithWatchdog(testAgentTrust(), invalidWatchdog, "/dev/invalid-sbr", "", "test-cluster", 0, 0, 0, 0, 0, 0,
 		"invalid", 8087, 10*time.Minute, true, 2*time.Second, testutils.NewFakeClient(t),
 		&rest.Config{}, createManagerPrefix(), false)
 	if err == nil {
@@ -729,7 +726,7 @@ func BenchmarkSBRAgent_WriteHeartbeat(b *testing.B) {
 		b.Fatalf("Failed to create test SBR device: %v", err)
 	}
 
-	agent, err := NewSBRAgentWithWatchdog(mockWatchdog, sbrPath, "test-node", "test-cluster", 1,
+	agent, err := NewSBRAgentWithWatchdog(testAgentTrust(), mockWatchdog, sbrPath, "test-node", "test-cluster", 1,
 		30*time.Second, 5*time.Second, 15*time.Second, 5*time.Second, 30, "panic", 8080,
 		10*time.Minute, true, 2*time.Second, testutils.NewFakeClient(b), &rest.Config{}, createManagerPrefix(), false)
 	if err != nil {
@@ -758,7 +755,7 @@ func BenchmarkSBRAgent_ReadPeerHeartbeat(b *testing.B) {
 		b.Fatalf("Failed to create test SBR device: %v", err)
 	}
 
-	agent, err := NewSBRAgentWithWatchdog(mockWatchdog, sbrPath, "test-node", "test-cluster", 1,
+	agent, err := NewSBRAgentWithWatchdog(testAgentTrust(), mockWatchdog, sbrPath, "test-node", "test-cluster", 1,
 		30*time.Second, 5*time.Second, 15*time.Second, 5*time.Second, 30, "panic", 8080,
 		10*time.Minute, true, 2*time.Second, testutils.NewFakeClient(b), &rest.Config{}, createManagerPrefix(), false)
 	if err != nil {
@@ -959,7 +956,7 @@ func TestSBRAgent_FileLockingConfiguration(t *testing.T) {
 	// Test SBR device is always required (no more watchdog-only mode)
 	t.Run("SBRDeviceRequired", func(t *testing.T) {
 		// Try to create agent with empty SBR device path should fail
-		_, err := NewSBRAgentWithWatchdog(mockWatchdog, "", "test-node", "test-cluster", 1,
+		_, err := NewSBRAgentWithWatchdog(testAgentTrust(), mockWatchdog, "", "test-node", "test-cluster", 1,
 			1*time.Second, 1*time.Second, 1*time.Second, 1*time.Second, 30, "panic", 8202, 10*time.Minute, false,
 			2*time.Second, testutils.NewFakeClient(t), &rest.Config{}, createManagerPrefix(), false)
 		if err == nil {
@@ -1102,7 +1099,7 @@ var _ = Describe("Fence flow with real SBR agent", func() {
 				// Scenario: worker-1 runs with real peer loop; heartbeat interval matches fenceFlowSBRTimeout/2.
 				By("Creating real SBR agent and starting RunUntilShutdown")
 				mockWatchdog := mocks.NewMockWatchdog(filepath.Join(tmpDir, "watchdog"))
-				agent, err := NewSBRAgentWithWatchdog(mockWatchdog, sbrPath, "worker-1", "test-cluster", worker1ID,
+				agent, err := NewSBRAgentWithWatchdog(testAgentTrust(), mockWatchdog, sbrPath, "worker-1", "test-cluster", worker1ID,
 					1*time.Second, 1*time.Second, 1*time.Second, 1*time.Second, fenceFlowSBRTimeout, "panic", fenceFlowMetricsPort,
 					10*time.Minute, true, 2*time.Second,
 					k8sClient, cfg, createManagerPrefix(), false)
@@ -1229,7 +1226,7 @@ var _ = Describe("Fence flow with real SBR agent", func() {
 
 			By("Creating real SBR agent in detect-only mode and overriding recorder")
 			mockWatchdog := mocks.NewMockWatchdog(filepath.Join(tmpDir, "watchdog"))
-			agent, err := NewSBRAgentWithWatchdog(mockWatchdog, sbrPath, "worker-1", "test-cluster", worker1ID,
+			agent, err := NewSBRAgentWithWatchdog(testAgentTrust(), mockWatchdog, sbrPath, "worker-1", "test-cluster", worker1ID,
 				1*time.Second, 1*time.Second, 1*time.Second, 1*time.Second, fenceFlowSBRTimeout, "panic", detectOnlyMetricsPort,
 				10*time.Minute, true, 2*time.Second,
 				k8sClient, cfg, createManagerPrefix(), true)
@@ -1297,7 +1294,7 @@ var _ = Describe("Fence flow with real SBR agent", func() {
 			By("Creating real SBR agent (not detect-only) and overriding recorder")
 			mockWatchdog = mocks.NewMockWatchdog(filepath.Join(tmpDir, "watchdog"))
 			var err error
-			agent, err = NewSBRAgentWithWatchdog(mockWatchdog, sbrPath, "worker-1", "test-cluster", worker1ID,
+			agent, err = NewSBRAgentWithWatchdog(testAgentTrustFor(controllerNamespace), mockWatchdog, sbrPath, "worker-1", "test-cluster", worker1ID,
 				1*time.Second, 1*time.Second, 1*time.Second, 1*time.Second, fenceFlowSBRTimeout, rebootMethod, fenceFlowUnhealthyMetricsPort,
 				10*time.Minute, true, 2*time.Second,
 				c, cfg, controllerNamespace, false)
@@ -1381,12 +1378,10 @@ var _ = Describe("Fence flow with real SBR agent", func() {
 		When("remediation CR check fails (API error)", func() {
 			BeforeEach(func() {
 				controllerNamespace = createManagerPrefix()
-				By("Wrapping k8s client to fail Get(StorageBasedRemediation) for this node (simulate API unreachable)")
+				By("Wrapping the client to fail remediation lists")
 				failingClient := &failingRemediationGetClient{
-					delegate:      k8sClient,
-					failNamespace: controllerNamespace,
-					failName:      "worker-1",
-					err:           fmt.Errorf("simulated API unreachable"),
+					delegate: k8sClient,
+					err:      fmt.Errorf("simulated API unreachable"),
 				}
 				setupUnhealthyFenceFlow(failingClient, RebootMethodNone)
 				makeSBRUnhealthy()
@@ -1505,6 +1500,7 @@ func TestSlot1Cleanup_ClearWhenAssignedToDifferentNodeID(t *testing.T) {
 	k8sClient := testutils.NewFakeClient(t)
 
 	sbrAgent, err := NewSBRAgentWithWatchdog(
+		testAgentTrust(),
 		mockWatchdog,
 		heartbeatPath,
 		"test-node-cleanup", // Won't hash to slot 1
@@ -1549,6 +1545,7 @@ func TestSlot1Cleanup_PreserveWhenAssignedToNodeID1(t *testing.T) {
 	k8sClient := testutils.NewFakeClient(t)
 
 	sbrAgent, err := NewSBRAgentWithWatchdog(
+		testAgentTrust(),
 		mockWatchdog,
 		heartbeatPath,
 		"test-node-517", // Known to hash to slot 1 with cluster "test-cluster"
@@ -1598,6 +1595,7 @@ func TestSlot1Cleanup_UseNodeManagerLocking(t *testing.T) {
 	k8sClient := testutils.NewFakeClient(t)
 
 	sbrAgent, err := NewSBRAgentWithWatchdog(
+		testAgentTrust(),
 		mockWatchdog, heartbeatPath, "test-node-locking", "test-cluster",
 		1, 1*time.Second, 1*time.Second, 1*time.Second, 1*time.Second,
 		30, "panic", 8888, 10*time.Minute,
@@ -1649,6 +1647,7 @@ func TestSlot1CleanupWithMockDevice(t *testing.T) {
 		k8sClient := testutils.NewFakeClient(t)
 
 		agent, err := NewSBRAgentWithWatchdog(
+			testAgentTrust(),
 			mockWatchdog, heartbeatPath, "test-node", "test-cluster",
 			1, 1*time.Second, 1*time.Second, 1*time.Second, 1*time.Second,
 			30, "panic", 8888, 10*time.Minute, true, 2*time.Second,

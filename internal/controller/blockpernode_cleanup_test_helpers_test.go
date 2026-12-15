@@ -33,6 +33,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -902,6 +903,7 @@ func startCleanupManager(
 			Retry: noderestrictions.Retry{Attempts: 3, Delay: 10 * time.Millisecond, CallTimeout: 10 * time.Second},
 		})
 	}
+	harness.reconciler.Gate = testBoundaryGate(ginkgo.GinkgoT(), fixture.config.Namespace, mgr.GetClient(), SBRRemediationFinalizer)
 	Expect(harness.reconciler.SetupWithManager(mgr,
 		fmt.Sprintf("cleanup-%d", cleanupManagerCount.Load()))).To(Succeed())
 
