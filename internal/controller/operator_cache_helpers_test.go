@@ -442,6 +442,8 @@ func (f *operatorCacheFixture) seedWorkload(unlabeled bool) *cacheWorkload {
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	deployment.Spec.Template.Spec.Containers[0].Env = append(deployment.Spec.Template.Spec.Containers[0].Env,
+		corev1.EnvVar{Name: "DEPLOYMENT_NAMESPACE", Value: r.Gate.Trust().OperatorNamespace()})
 	deployment.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(config, api.GroupVersion.WithKind("StorageBasedRemediationConfig"))}
 	f.create(deployment)
 	replica := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "watcher-current", Namespace: config.Namespace, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(deployment, appsv1.SchemeGroupVersion.WithKind("Deployment"))}}, Spec: appsv1.ReplicaSetSpec{Replicas: ptr.To[int32](1), Selector: deployment.Spec.Selector.DeepCopy(), Template: *deployment.Spec.Template.DeepCopy()}}

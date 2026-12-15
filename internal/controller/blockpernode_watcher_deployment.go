@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/medik8s/common/pkg/boundary"
+
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -121,6 +123,8 @@ func (r *StorageBasedRemediationConfigReconciler) reconcileWatcherGroup(ctx cont
 		if err != nil {
 			return err
 		}
+		desired.Spec.Template.Spec.Containers[0].Env = append(desired.Spec.Template.Spec.Containers[0].Env,
+			corev1.EnvVar{Name: boundary.DefaultOperatorNamespaceEnv, Value: r.Gate.Trust().OperatorNamespace()})
 		if !exists {
 			deployment = desired
 			if err := controllerutil.SetControllerReference(config, deployment, r.Scheme); err != nil {

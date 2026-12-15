@@ -14,6 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	"github.com/medik8s/storage-based-remediation/v5/internal/blockpernode"
+	"github.com/medik8s/storage-based-remediation/v5/internal/utils"
 	"github.com/medik8s/storage-based-remediation/v5/internal/watcher"
 )
 
@@ -21,6 +22,9 @@ import (
 // +kubebuilder:rbac:groups="",resources=nodes/status,verbs=patch
 
 func run() error {
+	if _, err := utils.NewBoundaryTrustFromEnv(); err != nil {
+		return fmt.Errorf("deployment trust: %w", err)
+	}
 	var assignment blockpernode.WatcherTargets
 	if err := json.Unmarshal([]byte(os.Getenv(blockpernode.TargetsEnv)), &assignment); err != nil {
 		return err
