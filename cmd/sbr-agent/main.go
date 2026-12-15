@@ -35,6 +35,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/zapr"
+	"github.com/medik8s/common/pkg/nodestate"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
@@ -593,6 +594,19 @@ type SBRAgent struct {
 	nodeManagerStop  chan struct{}
 	staleNodeTimeout time.Duration
 
+	// peerMonitorDone closes when the peer monitor loop exits; Stop joins
+	// it so no loop tick can outlive the agent's shutdown and race
+	// whatever happens after (device closes, test teardown).
+	peerMonitorDone chan struct{}
+	// peerMonitorStarted reports that the peer monitor loop was launched.
+	// Stop joins ONLY a started loop: an agent whose loop never ran
+	// (constructed without Start - the unit-test helpers, or a heartbeat
+	// path that stays unset) has a done channel nobody will ever close,
+	// and waiting on it would stall every stop for the full bound. The
+	// flag is set before the goroutine launches - and again as the loop's
+	// first statement, so direct launches join too.
+	peerMonitorStarted atomic.Bool
+
 	// Failure tracking and retry configuration
 	watchdogFailureCount  int
 	sbrFailureCount       int
@@ -671,6 +685,33 @@ type SBRAgent struct {
 	// with a stale verdict. It is NOT held while sbrHealthyMutex is held:
 	// the disk I/O stays outside the health lock.
 	verdictWriteMutex sync.Mutex
+
+	// unrecordedVerdict is the latest storage-verdict transition whose
+	// journal recording the single-op admission refused while another
+	// admitted operation ran (ErrJournalBusy / ErrJournalWaitExpired): a
+	// short overlap that a blocking store would have serialized away, and
+	// the evidence gap the boot unit must not inherit for a whole boot.
+	// The entry is retried on every later observation until it lands or a
+	// non-busy failure gives it up; a later, different verdict replaces it
+	// so an obsolete transition is never replayed. Guarded by
+	// verdictWriteMutex; nil means every verdict the disk accepted - or
+	// conclusively failed to accept - is settled.
+	unrecordedVerdict    *nodestate.ConditionEntry
+	unrecordedVerdictSeq uint64
+
+	// verdictSeq is the monotonic sequence of the newest DECIDED verdict
+	// transition, assigned under sbrHealthyMutex at decision time. The
+	// recording path enforces it under verdictWriteMutex, so concurrent
+	// transitions can interleave their locks freely without the disk ever
+	// seeing an older transition land after a newer one.
+	verdictSeq uint64
+
+	// lastRecordedVerdictSeq is the sequence of the newest verdict
+	// transition that a recording attempt actually RECORDED, guarded by
+	// verdictWriteMutex. A transition whose sequence is older is dropped
+	// at the recording boundary: a newer decision already holds the
+	// evidence slot.
+	lastRecordedVerdictSeq uint64
 
 	// budgetLedger is the reset-budget authority (design §5.6): it refuses
 	// a second autonomous reboot attempt in the same outage and clears the
@@ -845,6 +886,10 @@ func NewSBRAgentWithWatchdog(
 		ioTimeout:           ioTimeout,
 		ctx:                 ctx,
 		cancel:              cancel,
+		// peerMonitorDone closes when the peer monitor loop exits; Stop
+		// joins it so no loop tick can outlive the agent's shutdown and
+		// race whatever happens after (device closes, test teardown).
+		peerMonitorDone:     make(chan struct{}),
 		sbrHealthy:          false,
 		heartbeatSequence:   0,
 		selfFenceDetected:   false,
@@ -1292,14 +1337,33 @@ func (s *SBRAgent) initializeNodeManagers(clusterName string, fileLockingEnabled
 // unit's arming tiers read it after an unclean shutdown: the published
 // verdict is the evidence that storage was actually unhealthy, not the
 // outcome of the last single write.
+//
+// Every decided transition carries a monotonic sequence number, captured
+// under the health lock and enforced under the verdict lock at recording
+// time: the recording can be slow or deferred, but the DISK can only ever
+// hold the newest decided transition. Without it, two concurrent
+// observers - the peer monitor deciding unhealthy, the device heartbeat
+// deciding healthy - could interleave their locks in opposite orders and
+// leave an obsolete verdict as the last durable evidence (the exact
+// ordering the verdictWriteMutex comment claims; the sequence makes the
+// claim true).
 func (s *SBRAgent) setSBRHealthy(healthy bool) {
 	s.sbrHealthyMutex.Lock()
 	changed := s.sbrHealthy != healthy
 	s.sbrHealthy = healthy
+	var seq uint64
+	if changed {
+		s.verdictSeq++
+		seq = s.verdictSeq
+	}
 	s.sbrHealthyMutex.Unlock()
 	if changed {
-		s.recordStorageVerdict(healthy)
+		s.recordVerdictTransition(healthy, seq)
+		return
 	}
+	// No transition, but an unrecorded verdict may still be waiting for a
+	// free journal slot: the observation cadence is its retry point.
+	s.retryUnrecordedVerdict()
 }
 
 // isSBRHealthy safely reads the SBR health status
@@ -1309,10 +1373,18 @@ func (s *SBRAgent) isSBRHealthy() bool {
 	return s.sbrHealthy
 }
 
+// recordHeartbeatSuccess marks one successful heartbeat and doubles as
+// the steady-cadence retry point for a retained storage verdict: a healthy
+// steady state never calls setSBRHealthy again, so a busy-refused
+// transition's evidence would otherwise wait for a state change that may
+// never come. The retry runs OUTSIDE the health lock (its own verdict lock
+// orders nothing against it - no path takes the verdict lock and then the
+// health lock).
 func (s *SBRAgent) recordHeartbeatSuccess() {
 	s.sbrHealthyMutex.Lock()
-	defer s.sbrHealthyMutex.Unlock()
 	s.lastHeartbeatTime = time.Now()
+	s.sbrHealthyMutex.Unlock()
+	s.retryUnrecordedVerdict()
 }
 
 // heartbeatStalled detects I/O that never returns, even when the failure counter
@@ -1688,6 +1760,7 @@ func (s *SBRAgent) StartWithContext(ctx context.Context) error {
 	// Start SBR device monitoring if available
 	if s.heartbeatDevicePath != "" {
 		go s.heartbeatLoop()
+		s.peerMonitorStarted.Store(true)
 		go s.peerMonitorLoop()
 	}
 
@@ -1732,6 +1805,21 @@ func (s *SBRAgent) Stop() error {
 
 	// Signal all goroutines to stop
 	s.cancel()
+	// Join the peer monitor loop: its final tick may still hold the
+	// heartbeat device open or touch agent-owned files, and every
+	// consumer of a stopped agent - including test teardown - must find
+	// the loop genuinely gone rather than racing its last observation.
+	// ONLY a started loop is joined: a never-started loop has nobody to
+	// close the done channel, and waiting would stall the stop for the
+	// full bound. A healthy loop exits on the cancelled context within
+	// one interval; the bound exists for a wedged tick.
+	if s.peerMonitorDone != nil && s.peerMonitorStarted.Load() {
+		select {
+		case <-s.peerMonitorDone:
+		case <-time.After(30 * time.Second):
+			logger.Error(nil, "Peer monitor loop did not stop within the shutdown bound")
+		}
+	}
 
 	// Record the orderly stop first, while the journal is still the agent's
 	// own business. A later failure to close a device is reported below, but
@@ -1977,7 +2065,9 @@ func (s *SBRAgent) heartbeatLoop() {
 					"maxFailures", MaxConsecutiveFailures)
 
 			} else {
-				// Success - reset failure count and update status
+				// Success - reset failure count and update status. The
+				// success hook also retries any retained storage verdict
+				// on this cadence (see recordHeartbeatSuccess).
 				s.recordHeartbeatSuccess()
 				s.resetFailureCount("heartbeat")
 				// Only mark as healthy if it was previously unhealthy AND no remediation CR exists
@@ -2005,6 +2095,8 @@ func (s *SBRAgent) heartbeatLoop() {
 
 // peerMonitorLoop continuously reads peer heartbeats and checks liveness
 func (s *SBRAgent) peerMonitorLoop() {
+	s.peerMonitorStarted.Store(true)
+	defer close(s.peerMonitorDone)
 	ticker := time.NewTicker(s.peerCheckInterval)
 	defer ticker.Stop()
 
@@ -3119,22 +3211,29 @@ func runBlockInit(devicePath string, ioTimeout time.Duration, log logr.Logger) e
 
 // openNodeJournal opens the single node-local journal used by the agent and
 // the pre-kubelet boot unit. A nil journal is a deliberate no-op for modes
-// that do not write node-local state.
+// that do not write node-local state. The journal is constructed first - it
+// resolves paths only - and the state-directory initialization runs through
+// the journal's admission under a bounded startup wait: admission must
+// precede the first journal filesystem access, an expired wait leaves the
+// initialization running with admission occupied, and the host owner keeps
+// wiring (including the requested connection) on its own schedule.
 func openNodeJournal(logger logr.Logger) *bootunit.Journal {
 	if !*journalEnabled {
 		logger.Info("Node-local journal is not enabled; shutdown state, storage outcomes and reboot decisions are not recorded",
 			"path", bootunit.HostStateRoot)
 		return nil
 	}
-	if err := bootunit.EnsureStateRoot(); err != nil {
-		logger.Error(err, "Cannot secure the node-local state directory; the journal will likely be unavailable",
-			"path", bootunit.HostStateRoot)
-	}
 	journal, err := bootunit.NewJournal("")
 	if err != nil {
 		logger.Error(err, "Cannot open the node-local journal; shutdown state and storage health will not be recorded",
 			"path", bootunit.HostStateRoot)
 		return nil
+	}
+	initCtx, cancel := context.WithTimeout(context.Background(), journalStartupTimeout)
+	defer cancel()
+	if err := journal.InitializeStateRoot(initCtx); err != nil {
+		logger.Error(err, "Cannot secure the node-local state directory within the startup wait; the journal stays available and its history stays unknown until the initialization ends",
+			"path", bootunit.HostStateRoot)
 	}
 	return journal
 }

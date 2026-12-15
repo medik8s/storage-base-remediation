@@ -93,6 +93,27 @@ func NewLedger(recovered *State, persist func(State) error) *Ledger {
 	return l
 }
 
+// AdoptUnknownFromRecovered replaces an unknown-history in-memory state
+// with a recovered durable state, once a journal that was refused busy at
+// startup first became readable. It never sets history backwards: a ledger
+// that charged anything became the authority over its own history at that
+// charge (see Charge), a prior adoption already found this exact state, and
+// a recovered state without trusted history adopts nothing. The report
+// tells the deferred startup recovery whether the durable budget it read
+// actually reached the decision paths.
+func (l *Ledger) AdoptUnknownFromRecovered(recovered *State) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if recovered == nil || !recovered.HistoryKnown {
+		return false
+	}
+	if l.state.Load().HistoryKnown {
+		return false
+	}
+	l.state.Store(cloneState(recovered))
+	return true
+}
+
 // PermitsAutonomous reports whether the node may make another autonomous
 // reboot attempt in the current outage (design §5.6 lines 648–654). The
 // answer is no only when trusted history shows the current unresolved

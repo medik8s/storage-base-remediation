@@ -23,6 +23,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -638,5 +640,56 @@ func TestNodeManager_AtomicSyncConflictRetries(t *testing.T) {
 	}
 	if _, found := table.GetNodeIDForNode("second-node"); !found {
 		t.Error("second-node not found in persisted table")
+	}
+}
+
+// Concurrent saves to the same mapping path must all succeed: the shared
+// SBD device means several node managers (on one host during tests, on
+// several hosts in production) legitimately persist to the same
+// <device>-nodemap file. The fixed temporary name raced - one writer's
+// rename consumed the temporary file another writer had just created, and
+// that writer's rename failed with ENOENT (the intermittent
+// TestConcurrentNodeManagers CI failure). The unique-per-call temporary
+// name makes every rename consume only its own file.
+func TestFileNodeMapStore_ConcurrentSavesToSamePath(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "shared-nodemap")
+	const writers, saves = 8, 25
+
+	var wg sync.WaitGroup
+	errs := make(chan error, writers*saves)
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			store := NewFileNodeMapStore(path)
+			for i := 0; i < saves; i++ {
+				if err := store.Save([]byte(fmt.Sprintf("writer-%d-save-%d", w, i))); err != nil {
+					errs <- err
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("concurrent save failed: %v", err)
+	}
+
+	// The final content must be one complete write, never a torn mix, and
+	// no temporary residue may remain in the directory.
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("final read failed: %v", err)
+	}
+	if !strings.Contains(string(data), "writer-") || !strings.Contains(string(data), "-save-") {
+		t.Fatalf("torn final content: %q", string(data))
+	}
+	leftovers, err := filepath.Glob(filepath.Join(dir, "shared-nodemap.tmp-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("temporary residue after concurrent saves: %v", leftovers)
 	}
 }

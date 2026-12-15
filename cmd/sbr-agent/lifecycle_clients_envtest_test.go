@@ -204,8 +204,9 @@ var _ = Describe("BlockPerNode release and access: lifecycle clients", func() {
 		// The real peer manager started the way the agent starts it.
 		managerCtx, cancelManager := context.WithCancel(ctx)
 		defer cancelManager()
-		Expect(startBlockPerNodePeerManager(managerCtx, cfg, 1,
-			"test-node", config.Name, namespace, logr.Discard())).To(Succeed())
+		_, err = startBlockPerNodePeerManager(managerCtx, cfg, 1,
+			"test-node", config.Name, namespace, logr.Discard())
+		Expect(err).NotTo(HaveOccurred())
 
 		// The local probe and journal fail on paths that cannot work and
 		// stay failing: their failures are node-local and must not stop the

@@ -712,3 +712,100 @@ func TestBudgetStateUnsupportedSchema(t *testing.T) {
 		t.Fatal("write over unsupported schema must fail")
 	}
 }
+
+// A cleared active marker must not rise from the reconstruction cache: when
+// the journal file vanishes between the read that cached the marker and the
+// clear, the clear invalidates the cached copy (unconditionally for
+// ClearArmingState, strictly for ClearArmingStateFor), so the next
+// deliberate initialization of an absent file cannot restore the decision
+// rejoin or the owner already removed.
+func TestClearedMarkersCannotRiseFromTheReconstructionCache(t *testing.T) {
+	markerFor := func(incident string) *ArmingState {
+		return &ArmingState{Version: 1, Phase: PhaseArmed, Source: SourceAutonomous,
+			IncidentID: incident, BeforeBootID: validTestBootID}
+	}
+
+	t.Run("unconditional clear drops the cached marker after the file vanishes", func(t *testing.T) {
+		journal := requestedTestJournal(t)
+		if err := journal.WriteArmingState(context.Background(), markerFor("incident-1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(journal.Path()); err != nil {
+			t.Fatal(err)
+		}
+		if err := journal.ClearArmingState(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		// The next absent-history initialization reconstructs without the
+		// cleared marker.
+		if err := journal.WriteBudgetState(context.Background(), func(*budget.State) (*budget.State, error) {
+			empty := budget.State{}
+			return &empty, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fresh, err := NewJournal(journal.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if marker, err := fresh.ReadArmingState(context.Background()); err == nil && marker != nil {
+			t.Fatalf("the cleared marker rose from the reconstruction cache: %+v", *marker)
+		}
+	})
+
+	t.Run("conditional clear drops exactly the matching cached marker", func(t *testing.T) {
+		journal := requestedTestJournal(t)
+		expect := markerFor("incident-1")
+		if err := journal.WriteArmingState(context.Background(), expect); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(journal.Path()); err != nil {
+			t.Fatal(err)
+		}
+		cleared, err := journal.ClearArmingStateFor(context.Background(), expect)
+		if err != nil || cleared {
+			t.Fatalf("clear = (%v, %v), want not-cleared without error on the absent file", cleared, err)
+		}
+		if err := journal.WriteBudgetState(context.Background(), func(*budget.State) (*budget.State, error) {
+			empty := budget.State{}
+			return &empty, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fresh, err := NewJournal(journal.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if marker, err := fresh.ReadArmingState(context.Background()); err == nil && marker != nil {
+			t.Fatalf("the matching cleared marker rose from the cache: %+v", *marker)
+		}
+	})
+
+	t.Run("conditional clear keeps a cached marker it did not match", func(t *testing.T) {
+		journal := requestedTestJournal(t)
+		if err := journal.WriteArmingState(context.Background(), markerFor("incident-other")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(journal.Path()); err != nil {
+			t.Fatal(err)
+		}
+		cleared, err := journal.ClearArmingStateFor(context.Background(), markerFor("incident-1"))
+		if err != nil || cleared {
+			t.Fatalf("clear = (%v, %v), want a strict non-match to clear nothing", cleared, err)
+		}
+		if err := journal.WriteBudgetState(context.Background(), func(*budget.State) (*budget.State, error) {
+			empty := budget.State{}
+			return &empty, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fresh, err := NewJournal(journal.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		marker, err := fresh.ReadArmingState(context.Background())
+		if err != nil || marker == nil || marker.IncidentID != "incident-other" {
+			t.Fatalf("a non-matching cached marker = (%v, %v); the strict semantics keep it", marker, err)
+		}
+	})
+}
