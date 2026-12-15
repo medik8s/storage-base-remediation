@@ -132,6 +132,15 @@ func (r *SBRRemediationReconciler) canRelease(key types.NamespacedName, crUID ty
 		if current.UID != crUID {
 			return fmt.Errorf("%w: request %s was replaced", errCannotAct, key)
 		}
+		if current.DeletionTimestamp.IsZero() {
+			retired, err := r.bindingRetired(ctx, current)
+			if err != nil {
+				return err
+			}
+			if !retired {
+				return fmt.Errorf("%w: request %s is not deleting and its assignment is active", errCannotAct, key)
+			}
+		}
 		return nil
 	}
 }
@@ -373,8 +382,14 @@ func (r *SBRRemediationReconciler) releaseRejoinCondition(
 			return err
 		}
 		if live.DeletionTimestamp.IsZero() {
-			return fmt.Errorf("%w: request %s stopped deleting",
-				errCannotAct, client.ObjectKeyFromObject(remediation))
+			retired, err := r.bindingRetired(ctx, live)
+			if err != nil {
+				return err
+			}
+			if !retired {
+				return fmt.Errorf("%w: request %s is not deleting and its assignment is active",
+					errCannotAct, client.ObjectKeyFromObject(remediation))
+			}
 		}
 		applicable, err := r.bootReleaseApplicable(ctx,
 			client.ObjectKeyFromObject(remediation), remediation.UID, nodeName)

@@ -436,7 +436,8 @@ func (r *SBRRemediationReconciler) saveOOSConfirmation(
 
 // oosEligibility is the writer callback of the OOS phase: it runs after
 // every Node read, including after a conflict, and re-checks the full live
-// gate before each addition attempt. Assignment state is not part of it.
+// gate before each addition attempt. A retiring assignment to the bound
+// configuration closes the gate; no other assignment state is part of it.
 func (r *SBRRemediationReconciler) oosEligibility(facts oosEligibilityFacts) noderestrictions.Eligible {
 	return r.oosEligibilityQualifying(facts, nil)
 }
@@ -452,6 +453,12 @@ func (r *SBRRemediationReconciler) oosEligibilityQualifying(
 		current, err := r.cleanupLiveState(ctx, facts)
 		if err != nil {
 			return err
+		}
+		// The writer runs this check after every fresh Node read, so a write in
+		// flight stops once the Node starts leaving the configuration.
+		if assignmentRetiredOn(node, current.Status.ConfigUID) {
+			return fmt.Errorf("%w: Node %q is leaving configuration %q",
+				errCannotAct, node.Name, current.Status.ConfigUID)
 		}
 		// The acceptance due time is re-checked before each addition
 		// attempt. The live gate above guarantees the matching acceptance,
