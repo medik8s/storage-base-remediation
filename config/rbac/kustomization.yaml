@@ -47,8 +47,6 @@ resources:
 - storagebasedremediationtemplate_admin_role.yaml
 - storagebasedremediationtemplate_editor_role.yaml
 - storagebasedremediationtemplate_viewer_role.yaml
-- storagebasedremediation_admin_role.yaml
-- storagebasedremediation_editor_role.yaml
 - storagebasedremediation_viewer_role.yaml
 - storagebasedremediationconfig_admin_role.yaml
 - storagebasedremediationconfig_editor_role.yaml
