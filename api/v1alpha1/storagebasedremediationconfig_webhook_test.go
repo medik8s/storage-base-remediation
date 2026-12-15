@@ -22,14 +22,25 @@ import (
 	"testing"
 	"time"
 
+	"github.com/medik8s/common/pkg/boundary"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+func admissionTestTrust(t *testing.T) *boundary.Trust {
+	t.Helper()
+	trust, err := boundary.NewTrust("sbr-operator-system")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return trust
+}
 
 func TestConfigUpdateEffectiveModes(t *testing.T) {
 	filesystem := SharedStorageVolumeModeFilesystem
 	block := SharedStorageVolumeModeBlock
 	perNode := SharedStorageVolumeModeBlockPerNode
-	validator := &StorageBasedRemediationConfigValidator{}
+	validator := &StorageBasedRemediationConfigValidator{trust: admissionTestTrust(t)}
 	for _, oldMode := range []*SharedStorageVolumeModeType{nil, &filesystem, &block, &perNode} {
 		for _, newMode := range []*SharedStorageVolumeModeType{nil, &filesystem, &block, &perNode} {
 			oldObj := &StorageBasedRemediationConfig{Spec: StorageBasedRemediationConfigSpec{
@@ -48,7 +59,7 @@ func TestConfigUpdateEffectiveModes(t *testing.T) {
 }
 
 func TestConfigDurationAdmission(t *testing.T) {
-	validator := &StorageBasedRemediationConfigValidator{}
+	validator := &StorageBasedRemediationConfigValidator{trust: admissionTestTrust(t)}
 	perNode := SharedStorageVolumeModeBlockPerNode
 	defaults := map[string]string{
 		ioTimeoutField: "15s", outageGraceField: "60s", recoveryPeriodField: "5m",
@@ -178,7 +189,7 @@ func isMutuallyExclusiveRole(key string) bool {
 func TestStorageBasedRemediationConfigValidator_ValidateUpdate_VolumeModeImmutability(t *testing.T) {
 	filesystem := SharedStorageVolumeModeFilesystem
 	block := SharedStorageVolumeModeBlock
-	validator := &StorageBasedRemediationConfigValidator{}
+	validator := &StorageBasedRemediationConfigValidator{trust: admissionTestTrust(t)}
 
 	tests := []struct {
 		name    string

@@ -331,7 +331,7 @@ func main() {
 	// Set up admission webhooks (only if enabled)
 	if enableWebhooks {
 		sbrConfigValidator := &medik8sv1alpha1.StorageBasedRemediationConfigValidator{}
-		if err := sbrConfigValidator.SetupWithManager(mgr); err != nil {
+		if err := sbrConfigValidator.SetupWithManager(mgr, configGate.Trust()); err != nil {
 			setupLog.Error(err, "unable to create webhook", "webhook", "StorageBasedRemediationConfig")
 			os.Exit(1)
 		}

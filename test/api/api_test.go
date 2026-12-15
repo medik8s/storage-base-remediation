@@ -28,6 +28,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/medik8s/common/pkg/boundary"
+
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -121,7 +123,11 @@ func TestAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	validator := &sbr.StorageBasedRemediationConfigValidator{}
-	if err := validator.SetupWithManager(mgr); err != nil {
+	trust, err := boundary.NewTrust(metav1.NamespaceDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validator.SetupWithManager(mgr, trust); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())

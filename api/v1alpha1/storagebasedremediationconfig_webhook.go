@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/medik8s/common/pkg/boundary"
+
 	ctrl "sigs.k8s.io/controller-runtime"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -31,10 +33,15 @@ var sbrConfigLog = logf.Log.WithName("sbrconfig-resource")
 // +kubebuilder:webhook:path=/validate-storage-based-remediation-medik8s-io-v1alpha1-storagebasedremediationconfig,mutating=false,failurePolicy=fail,sideEffects=None,groups=storage-based-remediation.medik8s.io,resources=storagebasedremediationconfigs,verbs=create;update,versions=v1alpha1,name=vstoragebasedremediationconfig.kb.io,admissionReviewVersions=v1
 
 // StorageBasedRemediationConfigValidator implements admission webhook validation for StorageBasedRemediationConfig
-type StorageBasedRemediationConfigValidator struct{}
+type StorageBasedRemediationConfigValidator struct {
+	trust *boundary.Trust
+}
 
 // ValidateCreate implements webhook.Validator so a webhook will be registered for the type
 func (v *StorageBasedRemediationConfigValidator) ValidateCreate(ctx context.Context, sbrConfig *StorageBasedRemediationConfig) (admission.Warnings, error) {
+	if err := validateBoundary(v.trust, sbrConfig, nil); err != nil {
+		return nil, err
+	}
 	sbrConfigLog.Info("validate create", "name", sbrConfig.Name, "namespace", sbrConfig.Namespace)
 
 	// Validate the StorageBasedRemediationConfig spec
@@ -54,6 +61,9 @@ func (v *StorageBasedRemediationConfigValidator) ValidateUpdate(
 	ctx context.Context,
 	oldSbrConfig, sbrConfig *StorageBasedRemediationConfig,
 ) (admission.Warnings, error) {
+	if err := validateBoundary(v.trust, sbrConfig, oldSbrConfig); err != nil {
+		return nil, err
+	}
 	sbrConfigLog.Info("validate update", "name", sbrConfig.Name, "namespace", sbrConfig.Namespace)
 
 	// Validate the StorageBasedRemediationConfig spec
@@ -97,7 +107,11 @@ func (v *StorageBasedRemediationConfigValidator) ValidateDelete(ctx context.Cont
 }
 
 // SetupWithManager sets up the webhook with the Manager.
-func (v *StorageBasedRemediationConfigValidator) SetupWithManager(mgr ctrl.Manager) error {
+func (v *StorageBasedRemediationConfigValidator) SetupWithManager(mgr ctrl.Manager, trust *boundary.Trust) error {
+	if trust == nil {
+		return fmt.Errorf("config admission requires namespace trust")
+	}
+	v.trust = trust
 	return ctrl.NewWebhookManagedBy(mgr, &StorageBasedRemediationConfig{}).
 		WithValidator(v).
 		Complete()
