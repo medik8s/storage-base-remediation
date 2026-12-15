@@ -199,21 +199,25 @@ func blockPerNodeShutdownPreserved(
 func closeBlockPerNodeWatchdogOnShutdown(
 	wd mocks.WatchdogInterface, rebootCommitted bool,
 	report agentEventReporter, log logr.Logger,
-) {
+) string {
 	if rebootCommitted {
 		log.Info("Reboot decision committed for this boot; the watchdog stays armed as the reset fallback")
-		return
+		return blockpernode.RebootCommittedMarker
 	}
+	evidence := blockpernode.WatchdogNotArmedMarker
 	if real, ok := wd.(*watchdog.Watchdog); ok {
+		evidence = blockpernode.WatchdogDisarmedMarker
 		if err := real.DisarmVerified(); err != nil {
 			log.Error(err, "Disarm BlockPerNode watchdog; the device may still be armed",
 				"reason", "WatchdogDisarmFailed")
 			report.warning("WatchdogDisarmFailed", err.Error())
+			evidence = ""
 		}
 	}
 	if err := wd.Close(); err != nil {
 		log.Error(err, "Close BlockPerNode watchdog")
 	}
+	return evidence
 }
 
 // runBlockPerNodeMode starts the peer manager first, then the private probe.
@@ -256,6 +260,9 @@ func runBlockPerNodeMode(
 		return err
 	}
 	if lock == nil {
+		// This process never controlled the watchdog or the boot unit gate.
+		saveStopEvidence(observationClient, nodeName, namespace,
+			blockpernode.StopEvidence{Watchdog: blockpernode.WatchdogNotArmedMarker}, log)
 		return nil
 	}
 	defer func() {
@@ -281,6 +288,30 @@ func runBlockPerNodeMode(
 	invocation := newChosenExecution(func(reason string, started func()) {
 		rebootBlockPerNode(rebootMethod, reason, log, started)
 	})
+	// Deferred calls run in reverse order: this one runs after the watchdog
+	// decision and after the owner exit ended every journal write that can
+	// reopen the boot unit gate, and before the host lock is released.
+	stopEvidence := blockpernode.StopEvidence{Watchdog: blockpernode.WatchdogNotArmedMarker}
+	defer func() {
+		switch {
+		case blockPerNodeShutdownPreserved(&rebootCommitted, invocation.coordinator):
+			// A chosen reboot keeps the gate: it protects that reboot's next boot.
+			stopEvidence.Watchdog = blockpernode.RebootCommittedMarker
+			saveStopEvidence(observationClient, nodeName, namespace, stopEvidence, log)
+			return
+		case watchdog.EmergencyFeeding():
+			stopEvidence.Watchdog = ""
+		}
+		if assignmentRetiring(observationClient, nodeName, configName, namespace, log) {
+			if err := clearArmingFlag(); err != nil {
+				log.Error(err, "Cannot disable future boot delays for the retiring assignment")
+			} else {
+				stopEvidence.BootDelaysDisabled = true
+			}
+		}
+		saveStopEvidence(observationClient, nodeName, namespace, stopEvidence, log)
+	}()
+
 	// The journal is opened only after the host lock is held: the lock
 	// must precede the first mutable journal load. The variable sits
 	// before the exit defer so the defer sees the opened journal.
@@ -349,7 +380,9 @@ func runBlockPerNodeMode(
 			// with its watchdog action; an ordinary choiceless shutdown
 			// disarms freshly-fed hardware through the verified path.
 			preserved := blockPerNodeShutdownPreserved(&rebootCommitted, invocation.coordinator)
-			closeBlockPerNodeWatchdogOnShutdown(wd, preserved, reportLifecycleEvent, log)
+			stopEvidence.Watchdog = closeBlockPerNodeWatchdogOnShutdown(wd, preserved, reportLifecycleEvent, log)
+			// Save it now: the owner exit can wait past the Pod's grace period.
+			saveStopEvidence(observationClient, nodeName, namespace, stopEvidence, log)
 		}()
 	}
 

@@ -212,6 +212,13 @@ func (r *StorageBasedRemediationConfigReconciler) updateNodeAssignment(ctx conte
 	if assignmentChanged {
 		delete(node.Annotations, blockpernode.AssignmentAnnotation)
 	}
+	if phase == blockpernode.Released {
+		for key := range node.Annotations {
+			if strings.HasPrefix(key, blockpernode.StopEvidencePrefix) {
+				delete(node.Annotations, key)
+			}
+		}
+	}
 	if manageLabel {
 		if group == "" {
 			delete(node.Labels, blockpernode.GroupAnnotation)
@@ -466,6 +473,29 @@ func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx cont
 			retiring[node.UID] = true
 		}
 		needsCleanup = needsCleanup || cleanup
+	}
+	if retirement := config.Status.Retirement; len(retiring) == 0 && retirement != nil &&
+		retirement.InventoryComplete && retirement.Phase != blockpernode.Released {
+		// Read the Nodes from the API, not the cache. A stale cache can miss a Node
+		// that is still leaving, and clearing the status then would drop its checks.
+		var liveNodes corev1.NodeList
+		if err := r.liveReader().List(ctx, &liveNodes); err != nil {
+			return requeue, err
+		}
+		for _, node := range liveNodes.Items {
+			owner, err := blockpernode.DecodeOwner(node.Annotations[blockpernode.OwnerAnnotation])
+			if err == nil && owner.NodeUID == node.UID && owner.ConfigUID == config.UID &&
+				(owner.Phase == blockpernode.Retiring || owner.Phase == blockpernode.Shutdown) {
+				// The cache is stale: a Node is still leaving.
+				return requeue, nil
+			}
+		}
+		// No Node is leaving any more, also when the last one was deleted: the
+		// agent DaemonSet follows the configuration again.
+		config.Status.Retirement = nil
+		if err := r.Status().Update(ctx, config); err != nil {
+			return requeue, err
+		}
 	}
 	if len(retiring) != 0 {
 		for _, node := range targets {

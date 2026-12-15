@@ -391,6 +391,16 @@ func (r *SBRRemediationReconciler) reconcileBlockPerNode(
 		return r.releaseBlockPerNode(ctx, remediation)
 	}
 
+	// A request bound to a retiring assignment releases what it owns now: its
+	// configuration finishes retiring only after that release.
+	retired, err := r.bindingRetired(ctx, remediation)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if retired {
+		return r.releaseRetiredBinding(ctx, remediation)
+	}
+
 	// An accepted, bound peer request runs the cleanup path: the delayed
 	// OutOfService confirmation and the bounded workload observation. The
 	// dispatch runs before the assignment resolution, and it never checks
