@@ -38,6 +38,7 @@ var (
 	ErrIoctlNotSupported = errors.New("ioctl not supported by watchdog driver")
 	// ErrSysfsNotAvailable indicates that sysfs is not available on this platform
 	ErrSysfsNotAvailable = errors.New("sysfs not available on this platform")
+	errInvalidTimeout    = errors.New("ioctl returned invalid timeout value")
 )
 
 // Retry configuration constants for watchdog operations
@@ -492,7 +493,7 @@ func (w *Watchdog) Path() string {
 // Timeout queries the watchdog device timeout.
 // It tries multiple methods in order:
 // 1. WDIOC_GETTIMEOUT ioctl (preferred method)
-// 2. Sysfs reading from /sys/class/watchdog (fallback method)
+// 2. Sysfs reading from /sys/class/watchdog when ioctl is unsupported or returns a non-positive timeout
 // Returns the timeout as time.Duration, or an error if discovery fails.
 func (w *Watchdog) Timeout() (time.Duration, error) {
 	if !w.isOpen || w.fd < 0 {
@@ -504,20 +505,24 @@ func (w *Watchdog) Timeout() (time.Duration, error) {
 		return DefaultSoftdogTimeout, nil
 	}
 
+	return w.discoverTimeout(w.getTimeoutIoctl, w.getTimeoutSysfs)
+}
+
+func (w *Watchdog) discoverTimeout(ioctl, sysfs func() (time.Duration, error)) (time.Duration, error) {
 	// Try ioctl first (preferred method)
-	timeout, err := w.getTimeoutIoctl()
+	timeout, err := ioctl()
 	if err == nil {
 		w.logger.V(1).Info("Discovered watchdog timeout via ioctl", "timeout", timeout)
 		return timeout, nil
 	}
 
-	if !errors.Is(err, ErrIoctlNotSupported) {
+	if !errors.Is(err, ErrIoctlNotSupported) && !errors.Is(err, errInvalidTimeout) {
 		return 0, fmt.Errorf("ioctl timeout discovery failed: %w", err)
 	}
 
-	// If ioctl is not supported, try sysfs fallback
-	w.logger.V(1).Info("WDIOC_GETTIMEOUT ioctl not supported, trying sysfs fallback", "ioctlError", err)
-	timeout, sysfsErr := w.getTimeoutSysfs()
+	// Try sysfs only for unsupported ioctl or a non-positive timeout.
+	w.logger.V(1).Info("WDIOC_GETTIMEOUT ioctl unsupported or timeout invalid, trying sysfs fallback", "ioctlError", err)
+	timeout, sysfsErr := sysfs()
 	if sysfsErr == nil {
 		w.logger.V(1).Info("Discovered watchdog timeout via sysfs", "timeout", timeout)
 		return timeout, nil

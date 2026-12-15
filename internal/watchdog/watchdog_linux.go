@@ -84,15 +84,21 @@ func (w *Watchdog) getTimeoutSysfs() (time.Duration, error) {
 
 // getTimeoutIoctl reads the actual hardware timeout from the watchdog device using ioctl
 func (w *Watchdog) getTimeoutIoctl() (time.Duration, error) {
-	timeoutSeconds, err := unix.IoctlGetInt(w.fd, unix.WDIOC_GETTIMEOUT)
+	// A 4-byte kernel write into an 8-byte Go int misplaces the value on big-endian s390x.
+	return w.readTimeoutIoctl(unix.IoctlGetUint32)
+}
+
+func (w *Watchdog) readTimeoutIoctl(ioctlGetUint32 func(int, uint) (uint32, error)) (time.Duration, error) {
+	value, err := ioctlGetUint32(w.fd, unix.WDIOC_GETTIMEOUT)
 	if err != nil {
 		if errors.Is(err, unix.ENOTTY) {
 			return 0, ErrIoctlNotSupported
 		}
 		return 0, fmt.Errorf("ioctl unix.WDIOC_GETTIMEOUT failed: %w", err)
 	}
+	timeoutSeconds := int32(value)
 	if timeoutSeconds <= 0 {
-		return 0, fmt.Errorf("ioctl returned invalid timeout value: %d", timeoutSeconds)
+		return 0, fmt.Errorf("%w: %d", errInvalidTimeout, timeoutSeconds)
 	}
 
 	timeoutDuration := time.Duration(timeoutSeconds) * time.Second
