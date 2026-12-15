@@ -246,6 +246,7 @@ var _ = Describe("BlockPerNode release and access: compatibility", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		releaser := &blockpernode.RejoinReleaser{
+			Trust:  testBoundaryGate(GinkgoT(), claimFixture.config.Namespace, releaserClient, SBRRemediationFinalizer).Trust(),
 			Client: releaserClient, NodeName: claimFixture.node.Name,
 			NodeUID: string(claimFixture.node.UID), Journal: &rejoinTestJournal{},
 			RecoveryPeriod: time.Minute,

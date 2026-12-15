@@ -470,7 +470,7 @@ func runBlockPerNodeMode(
 		enroll := func() string {
 			return setupBlockPerNodeBootUnit(ctx, observationClient, nodeName, journal, detectOnly, log)
 		}
-		startBlockPerNodeRejoin(ctx, observationClient, nodeName, journal,
+		startBlockPerNodeRejoin(trust, ctx, observationClient, nodeName, journal,
 			bootUnitNodeUID, enroll, probe.Status, log)
 		<-ctx.Done()
 		<-probeDone
@@ -1335,6 +1335,7 @@ func setupBlockPerNodeBootUnit(
 // UID and let it uncordon a cordon that was never placed for that Node. A
 // missing binding postpones the release until enroll re-establishes it.
 func startBlockPerNodeRejoin(
+	trust *boundary.Trust,
 	ctx context.Context,
 	c client.Client,
 	nodeName string,
@@ -1352,6 +1353,7 @@ func startBlockPerNodeRejoin(
 		armingClearer = journal
 	}
 	releaser := &blockpernode.RejoinReleaser{
+		Trust:  trust,
 		Client: c, NodeName: nodeName, NodeUID: enrolledNodeUID,
 		Journal: armingClearer, RecoveryPeriod: *autonomousRebootRecoveryPeriodFlag,
 		BootID: currentHostBootID,

@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/medik8s/common/pkg/annotations"
+	"github.com/medik8s/common/pkg/boundary"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -69,6 +70,15 @@ func (f *failingArmingKeeper) clear(_ context.Context, expect *bootunit.ArmingSt
 	return false, errors.New("journal busy")
 }
 
+func rejoinTestTrust(t *testing.T) *boundary.Trust {
+	t.Helper()
+	trust, err := boundary.NewTrust("sbr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return trust
+}
+
 func rejoinTestScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	scheme := runtime.NewScheme()
@@ -113,6 +123,7 @@ func TestRejoinReleaserReleasesKeyedCordon(t *testing.T) {
 		IncidentID: rejoinTestIncA, BeforeBootID: rejoinTestPriorBoot,
 	}}
 	releaser := &RejoinReleaser{
+		Trust:  rejoinTestTrust(t),
 		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
 		RecoveryPeriod: 5 * time.Minute,
 		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
@@ -205,6 +216,7 @@ func TestRejoinReleaserGuards(t *testing.T) {
 			c := fake.NewClientBuilder().WithScheme(rejoinTestScheme(t)).
 				WithStatusSubresource(&corev1.Node{}).WithObjects(objects...).Build()
 			releaser := &RejoinReleaser{
+				Trust:  rejoinTestTrust(t),
 				Client: c, NodeName: node.Name, NodeUID: "node-uid", Journal: &fakeArmingClearer{},
 				RecoveryPeriod: 5 * time.Minute, HealthyFor: tc.health, Log: logr.Discard(),
 			}
@@ -249,6 +261,7 @@ func TestRejoinReleaserPostponesOnCordonOwnerRecord(t *testing.T) {
 				WithStatusSubresource(&corev1.Node{}).WithObjects(node).Build()
 			journal := &fakeArmingClearer{}
 			releaser := &RejoinReleaser{
+				Trust:  rejoinTestTrust(t),
 				Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
 				RecoveryPeriod: 5 * time.Minute,
 				HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
@@ -283,6 +296,7 @@ func TestRejoinReleaserIgnoresEmptyOwnerRecord(t *testing.T) {
 		WithStatusSubresource(&corev1.Node{}).WithObjects(node).Build()
 	journal := &fakeArmingClearer{}
 	releaser := &RejoinReleaser{
+		Trust:  rejoinTestTrust(t),
 		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
 		RecoveryPeriod: 5 * time.Minute,
 		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
@@ -304,6 +318,7 @@ func TestRejoinReleaserPostponesOnUnknownIdentity(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&corev1.Node{}).WithObjects(node).Build()
 	releaser := &RejoinReleaser{
+		Trust:  rejoinTestTrust(t),
 		Client: c, NodeName: node.Name, NodeUID: "", Journal: &fakeArmingClearer{},
 		RecoveryPeriod: 5 * time.Minute,
 		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
@@ -329,6 +344,7 @@ func TestRejoinReleaserStopsWhenACRAppearsBeforeTheWrite(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&corev1.Node{}).WithObjects(node).Build()
 	releaser := &RejoinReleaser{
+		Trust:  rejoinTestTrust(t),
 		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: &fakeArmingClearer{},
 		RecoveryPeriod: 5 * time.Minute,
 		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
@@ -380,6 +396,7 @@ func TestRejoinReleaserRetriesArmingCleanupAfterCordonRelease(t *testing.T) {
 		Version: 1, Phase: bootunit.PhaseArmed, NodeUID: string(node.UID), IncidentID: "inc-1",
 	}, failClears: 1}
 	releaser := &RejoinReleaser{
+		Trust:  rejoinTestTrust(t),
 		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
 		RecoveryPeriod: 5 * time.Minute,
 		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
@@ -426,6 +443,7 @@ func TestRejoinReleaserCleanupLeavesCurrentBootDecision(t *testing.T) {
 		IncidentID: "inc-pending", BeforeBootID: testRebootBootID,
 	}}
 	releaser := &RejoinReleaser{
+		Trust:  rejoinTestTrust(t),
 		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
 		RecoveryPeriod: 5 * time.Minute,
 		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
@@ -455,6 +473,7 @@ func TestRejoinReleaserPostponesWhileResetPending(t *testing.T) {
 		IncidentID: "inc-pending", BeforeBootID: testRebootBootID,
 	}}
 	releaser := &RejoinReleaser{
+		Trust:  rejoinTestTrust(t),
 		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
 		RecoveryPeriod: 5 * time.Minute,
 		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
@@ -492,6 +511,7 @@ func TestRejoinReleaserClearsOnlyItsOwnIncident(t *testing.T) {
 		IncidentID: "inc-old", BeforeBootID: rejoinTestPriorBoot,
 	}}
 	releaser := &RejoinReleaser{
+		Trust:  rejoinTestTrust(t),
 		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
 		RecoveryPeriod: 5 * time.Minute,
 		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
@@ -536,6 +556,7 @@ func TestRejoinReleaserPostponesWhenArmingReadFails(t *testing.T) {
 		readErr: errors.New("journal unreadable"),
 	}
 	releaser := &RejoinReleaser{
+		Trust:  rejoinTestTrust(t),
 		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
 		RecoveryPeriod: 5 * time.Minute,
 		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
@@ -577,6 +598,7 @@ func TestRejoinReleaserClearsNothingUnread(t *testing.T) {
 		WithStatusSubresource(&corev1.Node{}).WithObjects(node).Build()
 	journal := &failingArmingKeeper{}
 	releaser := &RejoinReleaser{
+		Trust:  rejoinTestTrust(t),
 		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
 		RecoveryPeriod: 5 * time.Minute,
 		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
@@ -613,7 +635,7 @@ func TestRejoinReleaserHoldsForAnnotationTargetedRequest(t *testing.T) {
 	// A generated request name with the node-name annotation targeting this
 	// node and no status UID yet - exactly the fresh-request shape.
 	request := &v1alpha1.StorageBasedRemediation{ObjectMeta: metav1.ObjectMeta{
-		Name: "sbrr-7f3a-generated", Namespace: "default",
+		Name: "sbrr-7f3a-generated", Namespace: "openshift-workload-availability-eu",
 		Annotations: map[string]string{annotations.NodeNameAnnotation: node.Name},
 	}}
 	c := fake.NewClientBuilder().WithScheme(scheme).
@@ -623,6 +645,7 @@ func TestRejoinReleaserHoldsForAnnotationTargetedRequest(t *testing.T) {
 		IncidentID: rejoinTestIncA, BeforeBootID: rejoinTestPriorBoot,
 	}}
 	releaser := &RejoinReleaser{
+		Trust:  rejoinTestTrust(t),
 		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
 		RecoveryPeriod: 5 * time.Minute,
 		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },

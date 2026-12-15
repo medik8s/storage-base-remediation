@@ -33,6 +33,7 @@ func TestRequestedServiceParity(t *testing.T) {
 
 	releaser := func() *RejoinReleaser {
 		return &RejoinReleaser{
+			Trust:    rejoinTestTrust(t),
 			NodeName: "node",
 			NodeUID:  "node-uid",
 			BootID:   func() string { return currentBoot },

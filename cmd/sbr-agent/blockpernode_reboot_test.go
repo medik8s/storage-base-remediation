@@ -256,6 +256,7 @@ func TestBlockPerNodeRejoinLoopRetriesEnrollment(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&corev1.Node{}).Build()
 	releaser := &blockpernode.RejoinReleaser{
+		Trust:  testAgentTrust(),
 		Client: c, NodeName: bpnTestNodeName, NodeUID: "",
 		RecoveryPeriod: 5 * time.Minute,
 		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },

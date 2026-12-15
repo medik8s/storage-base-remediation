@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/medik8s/common/pkg/annotations"
+	"github.com/medik8s/common/pkg/boundary"
 
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -39,6 +40,7 @@ type ArmingKeeper interface {
 // storage when no remediation CR claimed the Node. A peer owns the release
 // whenever a CR exists, so this path must do nothing in that case.
 type RejoinReleaser struct {
+	Trust          *boundary.Trust
 	Client         client.Client
 	NodeName       string
 	NodeUID        string
@@ -63,6 +65,9 @@ type RejoinReleaser struct {
 // and the journal arming state. Every interrupted write leaves a state the
 // next cycle can safely redo.
 func (r *RejoinReleaser) Release(ctx context.Context) (bool, error) {
+	if r.Trust == nil {
+		return false, fmt.Errorf("rejoin release requires namespace trust")
+	}
 	if r.Client == nil || r.NodeName == "" {
 		return false, fmt.Errorf("rejoin releaser has no client or node name")
 	}
@@ -293,11 +298,17 @@ func (r *RejoinReleaser) healthyForPeriod() bool {
 }
 
 func (r *RejoinReleaser) claimedByRemediation(ctx context.Context, node *corev1.Node) (bool, error) {
+	if r.Trust == nil {
+		return false, fmt.Errorf("rejoin claims require namespace trust")
+	}
 	list := &v1alpha1.StorageBasedRemediationList{}
 	if err := r.Client.List(ctx, list); err != nil {
 		return false, fmt.Errorf("list remediation CRs: %w", err)
 	}
 	for _, cr := range list.Items {
+		if !r.Trust.IsTrusted(cr.Namespace) {
+			continue
+		}
 		// The same target resolution the remediation controller applies:
 		// the NHC node-name annotation with a generated request name is how
 		// requests normally arrive, so the CR's own name alone proves
