@@ -126,7 +126,7 @@ var _ = AfterEach(func() {
 
 	// Collect agent logs after cleanup and readiness verification
 	debugCollector := newDebugCollector(testClients, testNamespace.ArtifactsDir)
-	debugCollector.collectAgentLogs(testNamespace.Name)
+	debugCollector.collectAgentLogs(testNamespace.OperatorNamespace().Name)
 })
 
 func createReportAndCleanUp() {

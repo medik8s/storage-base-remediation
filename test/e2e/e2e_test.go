@@ -286,7 +286,7 @@ func testBasicStorageBasedRemediationConfiguration() *medik8sv1alpha1.StorageBas
 	GinkgoWriter.Printf("Selected storage class for testing: %s\n", testStorageClassName)
 
 	name := fmt.Sprintf("test-sbr-config-%d", time.Now().UnixNano()/1000000000)
-	sbrConfig, err := testNamespace.CreateStorageBasedRemediationConfig(name, func(config *medik8sv1alpha1.StorageBasedRemediationConfig) {
+	sbrConfig, err := testNamespace.OperatorNamespace().CreateStorageBasedRemediationConfig(name, func(config *medik8sv1alpha1.StorageBasedRemediationConfig) {
 		config.Spec.WatchdogPath = "/dev/watchdog"
 		config.Spec.SharedStorageClass = testStorageClassName
 		if mode != nil {
@@ -298,7 +298,7 @@ func testBasicStorageBasedRemediationConfiguration() *medik8sv1alpha1.StorageBas
 	// Clean up the config and its agent pods at the end of the enclosing It block.
 	DeferCleanup(cleanupStorageBasedRemediationConfig, testNamespace, sbrConfig)
 
-	validator := newSBRAgentValidator(testNamespace)
+	validator := newSBRAgentValidator(testNamespace.OperatorNamespace())
 	opts := defaultValidateAgentDeploymentOptions(sbrConfig.Name)
 	opts.MinReadyPods = len(clusterInfo.WorkerNodes)
 	err = validator.validateAgentDeployment(opts)
@@ -353,7 +353,7 @@ func testStorageWriteCheckWithheldBlockModePortworx() {
 	By("Creating a block-mode StorageBasedRemediationConfig against the Portworx StorageClass")
 	blockMode := medik8sv1alpha1.SharedStorageVolumeModeBlock
 	name := fmt.Sprintf("test-sbr-config-block-%d", time.Now().UnixNano())
-	sbrConfig, err := testNamespace.CreateStorageBasedRemediationConfig(name, func(config *medik8sv1alpha1.StorageBasedRemediationConfig) {
+	sbrConfig, err := testNamespace.OperatorNamespace().CreateStorageBasedRemediationConfig(name, func(config *medik8sv1alpha1.StorageBasedRemediationConfig) {
 		config.Spec.WatchdogPath = "/dev/watchdog"
 		config.Spec.SharedStorageClass = portworxTestStorageClassName
 		config.Spec.SharedStorageVolumeMode = &blockMode
@@ -366,14 +366,14 @@ func testStorageWriteCheckWithheldBlockModePortworx() {
 	By("Waiting for the SBR agent DaemonSet to be created")
 	daemonSet := &appsv1.DaemonSet{}
 	Eventually(func() error {
-		return k8sClient.Get(ctx, types.NamespacedName{Name: daemonSetName, Namespace: testNamespace.Name}, daemonSet)
+		return k8sClient.Get(ctx, types.NamespacedName{Name: daemonSetName, Namespace: testNamespace.OperatorNamespace().Name}, daemonSet)
 	}, time.Minute*5, time.Second*10).Should(Succeed())
 
 	By("Verifying that not every node's agent becomes Ready (Portworx single-writer limitation): " +
 		"only the first-attaching node can write to the shared block device, so " +
 		"NumberReady must stay below min(2, DesiredNumberScheduled)")
 	Consistently(func() bool {
-		if err := k8sClient.Get(ctx, types.NamespacedName{Name: daemonSetName, Namespace: testNamespace.Name}, daemonSet); err != nil {
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: daemonSetName, Namespace: testNamespace.OperatorNamespace().Name}, daemonSet); err != nil {
 			GinkgoWriter.Printf("Failed to get DaemonSet %s: %v\n", daemonSetName, err)
 			return false
 		}
@@ -407,7 +407,7 @@ func testStorageWriteCheckWithheldBlockModePortworx() {
 	sbrRemediation := &medik8sv1alpha1.StorageBasedRemediation{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      targetNode.Metadata.Name,
-			Namespace: testNamespace.Name,
+			Namespace: testNamespace.OperatorNamespace().Name,
 		},
 		Spec: medik8sv1alpha1.StorageBasedRemediationSpec{},
 	}
@@ -453,7 +453,7 @@ func testStorageWriteCheckConfirmedBlockMode() {
 	By(fmt.Sprintf("Creating a block-mode StorageBasedRemediationConfig against StorageClass '%s'", sc.Name))
 	blockMode := medik8sv1alpha1.SharedStorageVolumeModeBlock
 	name := fmt.Sprintf("test-sbr-config-block-%d", time.Now().UnixNano())
-	sbrConfig, err := testNamespace.CreateStorageBasedRemediationConfig(name, func(config *medik8sv1alpha1.StorageBasedRemediationConfig) {
+	sbrConfig, err := testNamespace.OperatorNamespace().CreateStorageBasedRemediationConfig(name, func(config *medik8sv1alpha1.StorageBasedRemediationConfig) {
 		config.Spec.WatchdogPath = "/dev/watchdog"
 		config.Spec.SharedStorageClass = sc.Name
 		config.Spec.SharedStorageVolumeMode = &blockMode
@@ -462,7 +462,7 @@ func testStorageWriteCheckConfirmedBlockMode() {
 	DeferCleanup(cleanupStorageBasedRemediationConfig, testNamespace, sbrConfig)
 
 	By("Verifying SBR agents deploy and become Ready on block storage")
-	validator := newSBRAgentValidator(testNamespace)
+	validator := newSBRAgentValidator(testNamespace.OperatorNamespace())
 	opts := defaultValidateAgentDeploymentOptions(sbrConfig.Name)
 	opts.MinReadyPods = len(clusterInfo.WorkerNodes)
 	err = validator.validateAgentDeployment(opts)
@@ -511,7 +511,7 @@ func testIncompatibleStorageClass() {
 	}()
 
 	By("Creating StorageBasedRemediationConfig with incompatible storage class")
-	sbrConfig, err := testNamespace.CreateStorageBasedRemediationConfig("test-bad-storage-class", func(config *medik8sv1alpha1.StorageBasedRemediationConfig) {
+	sbrConfig, err := testNamespace.OperatorNamespace().CreateStorageBasedRemediationConfig("test-bad-storage-class", func(config *medik8sv1alpha1.StorageBasedRemediationConfig) {
 		config.Spec.WatchdogPath = "/dev/watchdog"
 		config.Spec.SharedStorageClass = gp3StorageClass.Name
 	})
@@ -522,7 +522,7 @@ func testIncompatibleStorageClass() {
 	By("Waiting for controller to detect storage class incompatibility")
 	Eventually(func() bool {
 		events := &corev1.EventList{}
-		err := k8sClient.List(ctx, events, client.InNamespace(testNamespace.Name))
+		err := k8sClient.List(ctx, events, client.InNamespace(testNamespace.OperatorNamespace().Name))
 		if err != nil {
 			return false
 		}
@@ -543,7 +543,7 @@ func testIncompatibleStorageClass() {
 	pvcName := sbrConfig.Spec.GetSharedStoragePVCName(sbrConfig.Name)
 	err = k8sClient.Get(ctx, types.NamespacedName{
 		Name:      pvcName,
-		Namespace: testNamespace.Name,
+		Namespace: testNamespace.OperatorNamespace().Name,
 	}, pvc)
 
 	if err != nil {
@@ -559,7 +559,7 @@ func testIncompatibleStorageClass() {
 	daemonSetName := fmt.Sprintf("sbr-agent-%s", sbrConfig.Name)
 	err = k8sClient.Get(ctx, types.NamespacedName{
 		Name:      daemonSetName,
-		Namespace: testNamespace.Name,
+		Namespace: testNamespace.OperatorNamespace().Name,
 	}, daemonSet)
 
 	if err != nil {
@@ -716,7 +716,7 @@ func checkNodeReboot(nodeName, reason, originalBootTime string, timeout time.Dur
 
 func cleanupRemediatedWorkloads(testNamespace *utils.TestNamespace, nodeName string) {
 	pods := &corev1.PodList{}
-	err := k8sClient.List(ctx, pods, client.InNamespace(testNamespace.Name), client.MatchingLabels{"app": "sbr-agent"})
+	err := k8sClient.List(ctx, pods, client.InNamespace(testNamespace.OperatorNamespace().Name), client.MatchingLabels{"app": "sbr-agent"})
 	Expect(err).NotTo(HaveOccurred(), "Failed to list SBR agent pods")
 
 	for _, pod := range pods.Items {
@@ -725,7 +725,7 @@ func cleanupRemediatedWorkloads(testNamespace *utils.TestNamespace, nodeName str
 
 			zero := int64(0)
 			policy := metav1.DeletePropagationBackground
-			err := testNamespace.Clients.Clientset.CoreV1().Pods(testNamespace.Name).Delete(
+			err := testNamespace.Clients.Clientset.CoreV1().Pods(pod.Namespace).Delete(
 				ctx, pod.Name, metav1.DeleteOptions{
 					GracePeriodSeconds: &zero,
 					PropagationPolicy:  &policy,
@@ -733,7 +733,7 @@ func cleanupRemediatedWorkloads(testNamespace *utils.TestNamespace, nodeName str
 			Expect(err).NotTo(HaveOccurred(), "Failed to force-delete SBR agent pod %s", pod.Name)
 
 			Eventually(func() bool {
-				_, err := testNamespace.Clients.Clientset.CoreV1().Pods(testNamespace.Name).Get(ctx, pod.Name, metav1.GetOptions{})
+				_, err := testNamespace.Clients.Clientset.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 				return err != nil
 			}, time.Minute*5, time.Second*10).Should(BeTrue(), "SBR agent pod %s was not removed", pod.Name)
 		}
@@ -824,7 +824,7 @@ func testStorageAccessInterruption(cluster ClusterInfo) {
 
 	By("Verifying no StorageBasedRemediation exists for the node yet")
 	remediations := &medik8sv1alpha1.StorageBasedRemediationList{}
-	Expect(k8sClient.List(ctx, remediations, client.InNamespace(testNamespace.Name))).To(Succeed())
+	Expect(k8sClient.List(ctx, remediations, client.InNamespace(testNamespace.OperatorNamespace().Name))).To(Succeed())
 	for _, r := range remediations.Items {
 		Expect(r.Name).NotTo(Equal(targetNode.Metadata.Name), "StorageBasedRemediation should not exist before NHC creates it")
 	}
@@ -834,7 +834,7 @@ func testStorageAccessInterruption(cluster ClusterInfo) {
 	sbrRemediation := &medik8sv1alpha1.StorageBasedRemediation{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      remediationName,
-			Namespace: testNamespace.Name,
+			Namespace: testNamespace.OperatorNamespace().Name,
 		},
 		Spec: medik8sv1alpha1.StorageBasedRemediationSpec{},
 	}
@@ -935,7 +935,7 @@ func testKubeletCommunicationFailure(cluster ClusterInfo) {
 	sbrRemediation := &medik8sv1alpha1.StorageBasedRemediation{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      remediationName,
-			Namespace: testNamespace.Name,
+			Namespace: testNamespace.OperatorNamespace().Name,
 		},
 		Spec: medik8sv1alpha1.StorageBasedRemediationSpec{},
 	}
@@ -978,7 +978,7 @@ func testFakeRemediation() {
 	sbrRemediation := &medik8sv1alpha1.StorageBasedRemediation{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      fakeNodeName,
-			Namespace: testNamespace.Name,
+			Namespace: testNamespace.OperatorNamespace().Name,
 		},
 		Spec: medik8sv1alpha1.StorageBasedRemediationSpec{},
 	}
@@ -1015,7 +1015,7 @@ func testNodeRemediation(cluster ClusterInfo) {
 	sbrRemediation := &medik8sv1alpha1.StorageBasedRemediation{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      nodeName,
-			Namespace: testNamespace.Name,
+			Namespace: testNamespace.OperatorNamespace().Name,
 		},
 		Spec: medik8sv1alpha1.StorageBasedRemediationSpec{},
 	}
@@ -1043,7 +1043,7 @@ func testNodeRemediation(cluster ClusterInfo) {
 	By("Verifying SBR remediation is triggered and processed for the disrupted node")
 	Eventually(func() bool {
 		remediations := &medik8sv1alpha1.StorageBasedRemediationList{}
-		err := k8sClient.List(ctx, remediations, client.InNamespace(testNamespace.Name))
+		err := k8sClient.List(ctx, remediations, client.InNamespace(testNamespace.OperatorNamespace().Name))
 		if err != nil {
 			return false
 		}
@@ -1208,7 +1208,7 @@ func testSBRInspection() {
 	By("Finding SBR agent pod for inspection")
 	pods := &corev1.PodList{}
 	err := k8sClient.List(ctx, pods,
-		client.InNamespace(testNamespace.Name),
+		client.InNamespace(testNamespace.OperatorNamespace().Name),
 		client.MatchingLabels{"app": "sbr-agent"})
 	Expect(err).NotTo(HaveOccurred())
 	Expect(pods.Items).ToNot(BeEmpty(), "Should find at least one SBR agent pod")
@@ -1216,30 +1216,31 @@ func testSBRInspection() {
 	time.Sleep(1 * time.Minute)
 
 	podName := pods.Items[0].Name
+	podNamespace := pods.Items[0].Namespace
 	By(fmt.Sprintf("Using SBR agent pod %s for inspection", podName))
 
 	By("Inspecting node mapping from SBR agent")
-	err = testNamespace.Clients.NodeMapSummary(podName, testNamespace.Name, "")
+	err = testNamespace.Clients.NodeMapSummary(podName, podNamespace, "")
 	Expect(err).NotTo(HaveOccurred(), "Failed to retrieve node mapping")
 
 	By("Attempting to inspect SBR device")
-	err = testNamespace.Clients.SBRDeviceSummary(podName, testNamespace.Name, "")
+	err = testNamespace.Clients.SBRDeviceSummary(podName, podNamespace, "")
 	Expect(err).NotTo(HaveOccurred(), "Failed to retrieve SBR device info")
 
 	By("Attempting to inspect fence device")
-	err = testNamespace.Clients.FenceDeviceSummary(podName, testNamespace.Name, "")
+	err = testNamespace.Clients.FenceDeviceSummary(podName, podNamespace, "")
 	Expect(err).NotTo(HaveOccurred(), "Failed to retrieve fence device info")
 
 	By(fmt.Sprintf("Saving inspection results to files %s", testNamespace.ArtifactsDir))
-	err = testNamespace.Clients.NodeMapSummary(podName, testNamespace.Name,
+	err = testNamespace.Clients.NodeMapSummary(podName, podNamespace,
 		fmt.Sprintf("%s/node-mapping-debug.txt", testNamespace.ArtifactsDir))
 	Expect(err).NotTo(HaveOccurred(), "Failed to save node mapping")
 
-	err = testNamespace.Clients.SBRDeviceSummary(podName, testNamespace.Name,
+	err = testNamespace.Clients.SBRDeviceSummary(podName, podNamespace,
 		fmt.Sprintf("%s/sbr-device-debug.txt", testNamespace.ArtifactsDir))
 	Expect(err).NotTo(HaveOccurred(), "Failed to save SBR device info")
 
-	err = testNamespace.Clients.FenceDeviceSummary(podName, testNamespace.Name,
+	err = testNamespace.Clients.FenceDeviceSummary(podName, podNamespace,
 		fmt.Sprintf("%s/fence-device-debug.txt", testNamespace.ArtifactsDir))
 	Expect(err).NotTo(HaveOccurred(), "Failed to save fence device info")
 
@@ -1247,7 +1248,7 @@ func testSBRInspection() {
 
 	allPods := &corev1.PodList{}
 	err = k8sClient.List(ctx, allPods,
-		client.InNamespace(testNamespace.Name),
+		client.InNamespace(testNamespace.OperatorNamespace().Name),
 		client.MatchingLabels{"app": "sbr-agent"})
 	Expect(err).NotTo(HaveOccurred())
 	Expect(allPods.Items).ToNot(BeEmpty(), "Should find at least one SBR agent pod")
@@ -1260,7 +1261,7 @@ func testSBRInspection() {
 	summaries := make([]podDeviceSummary, 0, len(allPods.Items))
 
 	for _, pod := range allPods.Items {
-		slots, err := testNamespace.Clients.GetSBRDeviceInfoFromPod(pod.Name, testNamespace.Name)
+		slots, err := testNamespace.Clients.GetSBRDeviceInfoFromPod(pod.Name, pod.Namespace)
 		GinkgoWriter.Printf("Pod %s SBR device slots:\n", pod.Name)
 		for _, slot := range slots {
 			GinkgoWriter.Printf("  - NodeID: %v, Type: %v, Sequence: %v, Timestamp: %v\n",
@@ -1317,7 +1318,7 @@ func testSBRAgentCrash(cluster ClusterInfo) {
 
 	pods := &corev1.PodList{}
 	err := k8sClient.List(ctx, pods,
-		client.InNamespace(testNamespace.Name),
+		client.InNamespace(testNamespace.OperatorNamespace().Name),
 		client.MatchingLabels{"app": "sbr-agent"},
 		client.MatchingFields{"spec.nodeName": targetNode.Metadata.Name})
 	Expect(err).NotTo(HaveOccurred())
@@ -1334,7 +1335,7 @@ func testSBRAgentCrash(cluster ClusterInfo) {
 	Eventually(func() bool {
 		newPods := &corev1.PodList{}
 		err := k8sClient.List(ctx, newPods,
-			client.InNamespace(testNamespace.Name),
+			client.InNamespace(testNamespace.OperatorNamespace().Name),
 			client.MatchingLabels{"app": "sbr-agent"},
 			client.MatchingFields{"spec.nodeName": targetNode.Metadata.Name})
 		if err != nil {
@@ -1458,7 +1459,7 @@ spec:
 	By("Verifying SBR agents continue running normally")
 	Consistently(func() bool {
 		pods := &corev1.PodList{}
-		err := k8sClient.List(ctx, pods, client.InNamespace(testNamespace.Name), client.MatchingLabels{"app": "sbr-agent"})
+		err := k8sClient.List(ctx, pods, client.InNamespace(testNamespace.OperatorNamespace().Name), client.MatchingLabels{"app": "sbr-agent"})
 		if err != nil {
 			return false
 		}
@@ -1642,10 +1643,10 @@ func cleanupTestArtifacts(testNamespace *utils.TestNamespace) {
 
 	cleanupAllNodes(testNamespace)
 
-	By("Cleaning up StorageBasedRemediation CRs from test namespace")
+	By("Removing StorageBasedRemediation CRs from the operator namespace")
 	sbrRemediations := &medik8sv1alpha1.StorageBasedRemediationList{}
 	err := testNamespace.Clients.Client.List(
-		testNamespace.Clients.Context, sbrRemediations, client.InNamespace(testNamespace.Name))
+		testNamespace.Clients.Context, sbrRemediations, client.InNamespace(testNamespace.OperatorNamespace().Name))
 	if err == nil {
 		for _, remediation := range sbrRemediations.Items {
 			if len(remediation.Finalizers) > 0 {
