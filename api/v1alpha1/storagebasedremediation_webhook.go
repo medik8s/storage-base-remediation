@@ -12,6 +12,7 @@ import (
 
 // +kubebuilder:webhook:path=/validate-storage-based-remediation-medik8s-io-v1alpha1-storagebasedremediation,mutating=false,failurePolicy=ignore,sideEffects=None,groups=storage-based-remediation.medik8s.io,resources=storagebasedremediations,verbs=create;update,versions=v1alpha1,name=vstoragebasedremediation.kb.io,admissionReviewVersions=v1
 
+// +kubebuilder:object:generate=false
 type StorageBasedRemediationValidator struct {
 	trust *boundary.Trust
 }

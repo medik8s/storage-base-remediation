@@ -33,6 +33,7 @@ var sbrConfigLog = logf.Log.WithName("sbrconfig-resource")
 // +kubebuilder:webhook:path=/validate-storage-based-remediation-medik8s-io-v1alpha1-storagebasedremediationconfig,mutating=false,failurePolicy=fail,sideEffects=None,groups=storage-based-remediation.medik8s.io,resources=storagebasedremediationconfigs,verbs=create;update,versions=v1alpha1,name=vstoragebasedremediationconfig.kb.io,admissionReviewVersions=v1
 
 // StorageBasedRemediationConfigValidator implements admission webhook validation for StorageBasedRemediationConfig
+// +kubebuilder:object:generate=false
 type StorageBasedRemediationConfigValidator struct {
 	trust *boundary.Trust
 }
