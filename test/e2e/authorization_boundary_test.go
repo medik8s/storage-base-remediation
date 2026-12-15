@@ -130,6 +130,8 @@ func (f *boundaryFixture) prepare(mode api.SharedStorageVolumeModeType, platform
 	var class *storagev1.StorageClass
 	if mode == api.SharedStorageVolumeModeFilesystem {
 		class, err = findRWXFilesystemStorageClass()
+	} else if mode == api.SharedStorageVolumeModeBlockPerNode {
+		class, err = findBoundaryBlockPerNodeStorageClass(ctx, k8sClient)
 	} else {
 		class, err = findBlockStorageClass()
 	}
@@ -165,6 +167,22 @@ func (f *boundaryFixture) prepare(mode api.SharedStorageVolumeModeType, platform
 	matchingBoundaryWebhooks(namespace, "storagebasedremediations", nil)
 	GinkgoWriter.Printf("Authorization fixture: mode=%s config=%s/%s trusted=%s\n",
 		mode, f.config.Namespace, f.config.Name, f.trust.Describe())
+}
+
+func findBoundaryBlockPerNodeStorageClass(ctx context.Context, reader client.Reader) (*storagev1.StorageClass, error) {
+	var classes storagev1.StorageClassList
+	if err := reader.List(ctx, &classes); err != nil {
+		return nil, fmt.Errorf("list BlockPerNode StorageClasses: %w", err)
+	}
+	for i := range classes.Items {
+		class := &classes.Items[i]
+		if class.Provisioner == "kubernetes.io/no-provisioner" ||
+			isRWXIncompatibleProvisioner(class.Provisioner) || class.Provisioner == portworxProvisioner {
+			continue
+		}
+		return class, nil
+	}
+	return nil, nil
 }
 
 func (f *boundaryFixture) prepareWorkers() {
