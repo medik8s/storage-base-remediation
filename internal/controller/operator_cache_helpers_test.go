@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/medik8s/common/pkg/boundary"
+
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -127,18 +129,19 @@ func (body *cacheWatchBody) Read(p []byte) (int, error) {
 }
 
 type operatorCacheFixture struct {
-	t              *testing.T
-	ctx            context.Context
-	client         client.Client
-	manager        ctrl.Manager
-	trace          *cacheAPITrace
-	config         *rest.Config
-	scheme         *runtime.Scheme
-	stopped        chan struct{}
-	runError       error
-	initialRetries float64
-	initialDepth   float64
-	started        time.Time
+	operatorNamespace string
+	t                 *testing.T
+	ctx               context.Context
+	client            client.Client
+	manager           ctrl.Manager
+	trace             *cacheAPITrace
+	config            *rest.Config
+	scheme            *runtime.Scheme
+	stopped           chan struct{}
+	runError          error
+	initialRetries    float64
+	initialDepth      float64
+	started           time.Time
 }
 
 func newOperatorCacheFixture(t *testing.T) *operatorCacheFixture {
@@ -170,7 +173,7 @@ func newOperatorCacheFixture(t *testing.T) *operatorCacheFixture {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	t.Cleanup(cancel)
-	return &operatorCacheFixture{t: t, ctx: ctx, client: direct, config: configuration, scheme: scheme, trace: &cacheAPITrace{}}
+	return &operatorCacheFixture{operatorNamespace: "ns", t: t, ctx: ctx, client: direct, config: configuration, scheme: scheme, trace: &cacheAPITrace{}}
 }
 
 func (f *operatorCacheFixture) create(objects ...client.Object) {
@@ -198,7 +201,16 @@ func (f *operatorCacheFixture) start(registered bool) {
 	if registered {
 		f.t.Setenv(api.RelatedImageAgent, "example.test/sbr:cache")
 		r := &StorageBasedRemediationConfigReconciler{Client: manager.GetClient(), Scheme: f.scheme, Recorder: manager.GetEventRecorderFor("sbrconfig"), isOpenShift: ptr.To(false)}
-		r.Gate = testBoundaryGate(f.t, "ns", manager.GetClient(), StorageBasedRemediationConfigFinalizerName)
+		trust, err := boundary.NewTrust(f.operatorNamespace)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		r.Gate, err = boundary.NewGate(trust, boundary.WithClient(manager.GetClient()),
+			boundary.WithRecorder(r.Recorder), boundary.WithKind("StorageBasedRemediationConfig"),
+			boundary.WithOwnedFinalizers(StorageBasedRemediationConfigFinalizerName))
+		if err != nil {
+			f.t.Fatal(err)
+		}
 		if err := r.SetupWithManager(manager); err != nil {
 			f.t.Fatal(err)
 		}
