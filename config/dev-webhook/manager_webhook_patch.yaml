@@ -8,6 +8,12 @@ spec:
     spec:
       containers:
       - name: manager
+        args:
+        - --metrics-bind-address=:8443
+        - --leader-elect
+        - --health-probe-bind-address=:8081
+        - --enable-remediation-webhook=true
+        - --enable-config-webhook=true
         ports:
         - containerPort: 9443
           name: webhook-server
