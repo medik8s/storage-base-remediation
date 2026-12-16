@@ -23,6 +23,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
@@ -52,19 +53,20 @@ func boundaryScopedRun() bool {
 }
 
 type boundaryFixture struct {
-	mode          api.SharedStorageVolumeModeType
-	view          *utils.TestNamespace
-	config        *api.StorageBasedRemediationConfig
-	trust         *boundary.Trust
-	namespaces    []*corev1.Namespace
-	foreign       []client.Object
-	request       *api.StorageBasedRemediation
-	requestNS     string
-	target        *corev1.Node
-	peer          *corev1.Node
-	workerLabels  map[string]types.UID
-	selectorValue string
-	recoveryPod   *corev1.Pod
+	mode            api.SharedStorageVolumeModeType
+	view            *utils.TestNamespace
+	config          *api.StorageBasedRemediationConfig
+	trust           *boundary.Trust
+	namespaces      []*corev1.Namespace
+	foreign         []client.Object
+	request         *api.StorageBasedRemediation
+	requestNS       string
+	target          *corev1.Node
+	peer            *corev1.Node
+	workerLabels    map[string]types.UID
+	selectorValue   string
+	recoveryPod     *corev1.Pod
+	deletionTargets []client.Object
 }
 
 func boundaryPoll(message string, timeout time.Duration, check func(context.Context) (bool, error)) error {
@@ -525,6 +527,128 @@ func (f *boundaryFixture) assertForeignInactive(config *api.StorageBasedRemediat
 	assertForeignArtifactsAbsent(config.Namespace)
 }
 
+func boundaryRejoinStatus(node *corev1.Node) []corev1.NodeCondition {
+	var conditions []corev1.NodeCondition
+	for _, condition := range node.Status.Conditions {
+		if string(condition.Type) == bootunit.RejoinConditionType {
+			conditions = append(conditions, condition)
+		}
+	}
+	return conditions
+}
+
+func (f *boundaryFixture) checkForeignDeletion(config *api.StorageBasedRemediationConfig, request *api.StorageBasedRemediation) {
+	binding := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{
+		Name: "sbr-agent-" + config.Namespace + "-" + config.Name,
+	}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "boundary-no-permissions-" + f.selectorValue},
+		Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Name: "sbr-agent", Namespace: config.Namespace}}}
+	// The binding has the cleanup target's name but grants no existing role.
+	Expect(k8sClient.Create(ctx, binding)).To(Succeed())
+	f.deletionTargets = append(f.deletionTargets, binding)
+	volumeMode := corev1.PersistentVolumeFilesystem
+	if f.mode != api.SharedStorageVolumeModeFilesystem {
+		volumeMode = corev1.PersistentVolumeBlock
+	}
+	claimName := config.Spec.GetSharedStoragePVCName(config.Name)
+	volume := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "sbr-boundary-" + f.selectorValue},
+		Spec: corev1.PersistentVolumeSpec{
+			StorageClassName: config.Spec.SharedStorageClass, PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
+			Capacity:    corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Mi")},
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}, VolumeMode: &volumeMode,
+			ClaimRef: &corev1.ObjectReference{APIVersion: "v1", Kind: "PersistentVolumeClaim", Name: claimName, Namespace: config.Namespace},
+			PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{
+				Driver: "boundary.invalid", VolumeHandle: f.selectorValue,
+			}},
+		}}
+	Expect(k8sClient.Create(ctx, volume)).To(Succeed())
+	f.deletionTargets = append(f.deletionTargets, volume)
+	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: config.Namespace},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			StorageClassName: ptr.To(config.Spec.SharedStorageClass), VolumeName: volume.Name, VolumeMode: &volumeMode,
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+			Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Mi")}},
+		}}
+	Expect(k8sClient.Create(ctx, claim)).To(Succeed())
+	f.deletionTargets = append(f.deletionTargets, claim)
+	Expect(boundaryPoll("The synthetic cleanup PVC did not bind", time.Minute, func(ctx context.Context) (bool, error) {
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(claim), claim); err != nil {
+			return false, err
+		}
+		return claim.Status.Phase == corev1.ClaimBound, nil
+	})).To(Succeed())
+	var synthetic *corev1.Node
+	if f.mode != api.SharedStorageVolumeModeBlockPerNode {
+		synthetic = &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "sbr-boundary-synthetic-" + f.selectorValue,
+			Annotations: map[string]string{boundaryTestLabel: f.selectorValue}},
+			Spec: corev1.NodeSpec{Unschedulable: true, Taints: []corev1.Taint{
+				{Key: corev1.TaintNodeOutOfService, Value: "nodeshutdown", Effect: corev1.TaintEffectNoExecute},
+				{Key: corev1.TaintNodeUnschedulable, Effect: corev1.TaintEffectNoSchedule},
+				{Key: corev1.TaintNodeNotReady, Effect: corev1.TaintEffectNoSchedule},
+			}}}
+		Expect(k8sClient.Create(ctx, synthetic)).To(Succeed())
+		f.deletionTargets = append(f.deletionTargets, synthetic)
+		synthetic.Status.Conditions = []corev1.NodeCondition{
+			{Type: corev1.NodeReady, Status: corev1.ConditionFalse, Reason: "SyntheticNode", LastHeartbeatTime: metav1.Now(), LastTransitionTime: metav1.Now()},
+			{Type: bootunit.RejoinConditionType, Status: corev1.ConditionTrue, Reason: "SyntheticRejoin", LastHeartbeatTime: metav1.Now(), LastTransitionTime: metav1.Now()},
+		}
+		Expect(k8sClient.Status().Update(ctx, synthetic)).To(Succeed())
+		request = &api.StorageBasedRemediation{ObjectMeta: metav1.ObjectMeta{
+			Name: synthetic.Name, Namespace: config.Namespace,
+			Finalizers: []string{boundaryRequestFinalizer, boundaryTestFinalizer},
+		}}
+		Expect(k8sClient.Create(ctx, request)).To(Succeed())
+		f.foreign = append(f.foreign, request)
+		request.Status.NodeUID = synthetic.UID
+	} else {
+		// Registered tests observe bound BlockPerNode CR release separately from authorized orphan work.
+		request.Status.NodeUID = f.target.UID
+	}
+	request.Status.ConfigUID = f.config.UID
+	request.SetCondition(api.SBRRemediationConditionAccepted, metav1.ConditionTrue, "TargetConfirmedCordon", "Synthetic deletion binding")
+	Expect(k8sClient.Status().Update(ctx, request)).To(Succeed())
+	beforeRequestStatus := *request.Status.DeepCopy()
+	beforeBinding := binding.DeepCopy()
+	beforeClaim := claim.DeepCopy()
+	var beforeNode *corev1.Node
+	if synthetic != nil {
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(synthetic), synthetic)).To(Succeed())
+		beforeNode = synthetic.DeepCopy()
+	}
+	for _, object := range []client.Object{config, request} {
+		Expect(k8sClient.Delete(ctx, object)).To(Succeed())
+		Expect(boundaryPoll("The watch did not release only the SBR-owned finalizer", time.Minute, func(ctx context.Context) (bool, error) {
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(object), object); err != nil {
+				return false, err
+			}
+			return slices.Equal(object.GetFinalizers(), []string{boundaryTestFinalizer}), nil
+		})).To(Succeed())
+	}
+	Consistently(func(g Gomega) {
+		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(binding), binding)).To(Succeed())
+		g.Expect(binding.RoleRef).To(Equal(beforeBinding.RoleRef))
+		g.Expect(binding.Subjects).To(Equal(beforeBinding.Subjects))
+		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(claim), claim)).To(Succeed())
+		g.Expect(claim.Spec).To(Equal(beforeClaim.Spec))
+		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(volume), volume)).To(Succeed())
+		g.Expect(volume.Spec.PersistentVolumeReclaimPolicy).To(Equal(corev1.PersistentVolumeReclaimRetain))
+		g.Expect(volume.Spec.ClaimRef.UID).To(Equal(claim.UID))
+		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(request), request)).To(Succeed())
+		g.Expect(request.Status).To(Equal(beforeRequestStatus))
+		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(config), config)).To(Succeed())
+		g.Expect(config.Status).To(Equal(api.StorageBasedRemediationConfigStatus{}))
+		var jobs batchv1.JobList
+		g.Expect(k8sClient.List(ctx, &jobs, client.InNamespace(config.Namespace))).To(Succeed())
+		g.Expect(jobs.Items).To(BeEmpty())
+		if synthetic != nil {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(synthetic), synthetic)).To(Succeed())
+			g.Expect(synthetic.Spec).To(Equal(beforeNode.Spec))
+			g.Expect(boundaryRejoinStatus(synthetic)).To(Equal(boundaryRejoinStatus(beforeNode)))
+			g.Expect(synthetic.Annotations[boundaryTestLabel]).To(Equal(beforeNode.Annotations[boundaryTestLabel]))
+		}
+		g.Expect(f.foreignNodeSafe()).To(Succeed())
+	}, 2*time.Second, 100*time.Millisecond).Should(Succeed())
+}
+
 func assertForeignArtifactsAbsent(namespace string) {
 	for _, list := range []client.ObjectList{
 		&appsv1.DaemonSetList{}, &appsv1.DeploymentList{}, &batchv1.JobList{}, &corev1.ServiceAccountList{},
@@ -622,9 +746,12 @@ func (f *boundaryFixture) releaseRequest() error {
 		if node.UID != f.target.UID {
 			return false, fmt.Errorf("the target Node was replaced")
 		}
-		record, err := noderestrictions.Decode(node.Annotations[noderestrictions.AnnotationKey])
-		if err != nil {
-			return false, err
+		record := &noderestrictions.Record{}
+		if raw, exists := node.Annotations[noderestrictions.AnnotationKey]; exists {
+			record, err = noderestrictions.Decode(raw)
+			if err != nil {
+				return false, err
+			}
 		}
 		if record.CordonOwnerUID == uid || record.OOSOwnerUID == uid || node.Spec.Unschedulable ||
 			node.Annotations[bootunit.RejoinCordonAnnotation] != "" {
@@ -713,6 +840,13 @@ func (f *boundaryFixture) cleanup() error {
 	}
 	if err := f.foreignNodeSafe(); err != nil {
 		return err
+	}
+	for i := len(f.deletionTargets) - 1; i >= 0; i-- {
+		object := f.deletionTargets[i]
+		uid := object.GetUID()
+		if err := k8sClient.Delete(ctx, object, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
 	}
 	if f.config != nil {
 		uid := f.config.UID
@@ -929,16 +1063,7 @@ var _ = Describe("Authorization boundary", Serial, Label("e2e", "authorization-b
 						Expect(config.Finalizers).To(ConsistOf(boundaryConfigFinalizer, boundaryTestFinalizer))
 						Expect(request.Finalizers).To(ConsistOf(boundaryRequestFinalizer, boundaryTestFinalizer))
 						fixture.checkPreflight(config, request)
-						for _, object := range []client.Object{config, request} {
-							Expect(k8sClient.Delete(ctx, object)).To(Succeed())
-							Expect(boundaryPoll("The watch did not release only the SBR-owned finalizer", time.Minute, func(ctx context.Context) (bool, error) {
-								if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(object), object); err != nil {
-									return false, err
-								}
-								return slices.Equal(object.GetFinalizers(), []string{boundaryTestFinalizer}), nil
-							})).To(Succeed())
-						}
-						fixture.assertForeignInactive(config, request)
+						fixture.checkForeignDeletion(config, request)
 					})
 					if mode == api.SharedStorageVolumeModeBlockPerNode {
 						It("accepts a trusted cross-namespace request and restores scheduling after release", func() {

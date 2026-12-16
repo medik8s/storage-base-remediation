@@ -15,6 +15,8 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -34,6 +36,114 @@ func boundaryWarning(f *operatorCacheFixture, obj client.Object) bool {
 		}
 	}
 	return false
+}
+
+func TestRegisteredConfigDeletionBoundary(t *testing.T) {
+	for _, mode := range []api.SharedStorageVolumeModeType{
+		api.SharedStorageVolumeModeFilesystem, api.SharedStorageVolumeModeBlock, api.SharedStorageVolumeModeBlockPerNode,
+	} {
+		for _, namespace := range []string{"sbr-operator-system", "openshift-workload-availability-eu", "tenant"} {
+			t.Run(string(mode)+"/"+namespace, func(t *testing.T) {
+				f := newOperatorCacheFixture(t)
+				f.operatorNamespace = "sbr-operator-system"
+				config := &api.StorageBasedRemediationConfig{
+					ObjectMeta: metav1.ObjectMeta{Name: "deletion", Namespace: namespace,
+						Finalizers: []string{StorageBasedRemediationConfigFinalizerName, "example.test/keep"}},
+					Spec: api.StorageBasedRemediationConfigSpec{
+						SharedStorageClass: "synthetic", SharedStorageVolumeMode: ptr.To(mode),
+					},
+				}
+				f.create(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}, config)
+				binding := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{
+					Name: "sbr-agent-" + namespace + "-" + config.Name,
+					Labels: map[string]string{blockpernode.ConfigurationUIDLabel: string(config.UID),
+						"sbrconfig": config.Name, "sbrconfig-namespace": namespace},
+				}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "sbr-operator-sbr-agent-role"},
+					Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Name: "sbr-agent", Namespace: namespace}}}
+				volumeMode := corev1.PersistentVolumeFilesystem
+				if mode != api.SharedStorageVolumeModeFilesystem {
+					volumeMode = corev1.PersistentVolumeBlock
+				}
+				volume := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "synthetic-deletion-volume"},
+					Spec: corev1.PersistentVolumeSpec{
+						StorageClassName: "synthetic", PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
+						Capacity:    corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Mi")},
+						AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}, VolumeMode: &volumeMode,
+						PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{
+							Driver: "boundary.invalid", VolumeHandle: "synthetic-deletion",
+						}},
+					}}
+				claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+					Name: config.Spec.GetSharedStoragePVCName(config.Name), Namespace: namespace,
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(config, api.GroupVersion.WithKind("StorageBasedRemediationConfig"))},
+				}, Spec: corev1.PersistentVolumeClaimSpec{
+					StorageClassName: ptr.To("synthetic"), VolumeName: volume.Name, VolumeMode: &volumeMode,
+					AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+					Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Mi")}},
+				}}
+				f.create(binding, volume, claim)
+				volume.Spec.ClaimRef = &corev1.ObjectReference{Name: claim.Name, Namespace: namespace, UID: claim.UID}
+				if err := f.client.Update(f.ctx, volume); err != nil {
+					t.Fatal(err)
+				}
+				beforeBinding, beforeClaim, beforeVolume := binding.DeepCopy(), claim.DeepCopy(), volume.DeepCopy()
+				if err := f.client.Delete(f.ctx, config); err != nil {
+					t.Fatal(err)
+				}
+				f.start(true)
+				cacheEventually(t, time.Now().Add(30*time.Second), func() bool {
+					var jobs batchv1.JobList
+					if err := f.client.List(f.ctx, &jobs, client.InNamespace(namespace)); err != nil {
+						t.Fatal(err)
+					}
+					for i := range jobs.Items {
+						job := &jobs.Items[i]
+						if job.Status.Succeeded == 0 {
+							job.Status.Succeeded = 1
+							if err := f.client.Status().Update(f.ctx, job); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+					return f.client.Get(f.ctx, client.ObjectKeyFromObject(config), config) == nil &&
+						slices.Equal(config.Finalizers, []string{"example.test/keep"})
+				}, "the terminating config retained the SBR-owned finalizer")
+				jobsCreated := 0
+				for _, call := range f.trace.snapshot() {
+					if call.Method == "POST" && strings.HasSuffix(call.Path, "/jobs") {
+						jobsCreated++
+					}
+				}
+				if err := f.client.Get(f.ctx, client.ObjectKeyFromObject(volume), volume); err != nil {
+					t.Fatal(err)
+				}
+				if namespace == "tenant" {
+					if err := f.client.Get(f.ctx, client.ObjectKeyFromObject(binding), binding); err != nil {
+						t.Fatal(err)
+					}
+					if err := f.client.Get(f.ctx, client.ObjectKeyFromObject(claim), claim); err != nil {
+						t.Fatal(err)
+					}
+					if !reflect.DeepEqual(binding, beforeBinding) || !reflect.DeepEqual(claim, beforeClaim) ||
+						!reflect.DeepEqual(volume, beforeVolume) || jobsCreated != 0 ||
+						!reflect.DeepEqual(config.Status, api.StorageBasedRemediationConfigStatus{}) {
+						t.Fatal("foreign config deletion changed a cleanup target or created a cleanup Job")
+					}
+				} else {
+					if !apierrors.IsNotFound(f.client.Get(f.ctx, client.ObjectKeyFromObject(binding), binding)) {
+						t.Fatal("trusted config deletion did not remove the active binding")
+					}
+					if mode != api.SharedStorageVolumeModeBlockPerNode &&
+						volume.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimDelete {
+						t.Fatal("trusted shared deletion did not change the retained PV policy")
+					}
+					if mode == api.SharedStorageVolumeModeFilesystem && jobsCreated == 0 {
+						t.Fatal("trusted filesystem deletion did not start its cleanup Job")
+					}
+				}
+			})
+		}
+	}
 }
 
 func requireNoForeignConfigEffects(f *operatorCacheFixture, config *api.StorageBasedRemediationConfig, target *corev1.Node) {
