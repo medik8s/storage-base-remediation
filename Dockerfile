@@ -15,7 +15,7 @@ WORKDIR /workspace
 COPY go.mod go.sum Makefile ./
 
 # Copy the go source and .git directory for version info
-COPY cmd/main.go cmd/boundary_setup.go cmd/
+COPY cmd/main.go cmd/boundary_setup.go cmd/webhook_setup.go cmd/
 COPY api/ api/
 COPY internal/ internal/
 COPY vendor/ vendor/
