@@ -374,7 +374,7 @@ spec:
                 - --metrics-bind-address=:8443
                 - --leader-elect
                 - --health-probe-bind-address=:8081
-                - --enable-webhooks=false
+                - --enable-remediation-webhook=true
                 command:
                 - /manager
                 env:
@@ -401,6 +401,9 @@ spec:
                   periodSeconds: 20
                 name: manager
                 ports:
+                - containerPort: 9443
+                  name: webhook-server
+                  protocol: TCP
                 - containerPort: 8443
                   name: https
                   protocol: TCP
@@ -502,3 +505,24 @@ spec:
     name: agent
   version: 99.9.9
   replaces: storage-based-remediation.v5.8.0
+  webhookdefinitions:
+  - admissionReviewVersions:
+    - v1
+    containerPort: 443
+    deploymentName: sbr-operator-controller-manager
+    failurePolicy: Ignore
+    generateName: vstoragebasedremediation.kb.io
+    rules:
+    - apiGroups:
+      - storage-based-remediation.medik8s.io
+      apiVersions:
+      - v1alpha1
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - storagebasedremediations
+    sideEffects: None
+    targetPort: 9443
+    type: ValidatingAdmissionWebhook
+    webhookPath: /validate-storage-based-remediation-medik8s-io-v1alpha1-storagebasedremediation
