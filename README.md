@@ -170,9 +170,27 @@ For a terminating excluded object, a gate removes only SBR-owned finalizers.
 Startup preflight reports excluded objects without changing them.
 Both CR kinds remain visible across namespaces.
 
+## Production admission webhook
+
+The Operator Lifecycle Manager (OLM) bundle enables only the remediation validating webhook.
+Its ClusterServiceVersion (CSV) declares one `spec.webhookdefinitions` entry.
+OLM creates the Service and admission configuration.
+OLM generates the certificates, injects the CA bundle, and mounts the certificates at `/tmp/k8s-webhook-server/serving-certs`.
+OLM rotates its certificates every two years and redeploys the operator.
+The operator adds no certificate-management code for this installation.
+
+Remediation admission uses `failurePolicy=Ignore`, so webhook failure does not stop API requests.
+The controller Gate enforces namespace trust regardless of webhook health.
+The config webhook stays disabled in production.
+OLM manages certificates on any cluster where it runs.
+
+Live verification must confirm the mounted certificate filename.
+OLM documentation names it `tls.cert`, but the Kubebuilder server expects `tls.crt`.
+The live OLM installation must confirm the actual filename before release.
+
 ## Admission development installation
 
-The default deployment and OLM bundle contain no admission resources.
+The default deployment contains no admission resources and sets neither webhook flag.
 Use the default deployment for gate-only tests:
 
 ```bash
@@ -182,6 +200,7 @@ make test-e2e LABEL_FILTER='authorization-boundary && boundary-shared'
 ```
 
 The isolated overlay adds admission feedback.
+It enables both webhook flags and retains script-managed certificates.
 Config admission uses `failurePolicy=Fail`.
 Remediation admission uses `failurePolicy=Ignore`.
 The remediation gate still enforces authorization when its webhook is unavailable.

@@ -132,7 +132,7 @@ test-imports: sort-imports ## Check for sorted imports
 	$(SORT_IMPORTS) .
 
 .PHONY: test-webhook-manifests
-test-webhook-manifests: kustomize yq ## Check default and development admission manifests.
+test-webhook-manifests: kustomize yq ## Check default, development, and generated bundle admission manifests.
 	KUSTOMIZE="$(KUSTOMIZE)" YQ="$(YQ)" bash scripts/test-webhook-manifests.sh
 
 .PHONY: fix-imports

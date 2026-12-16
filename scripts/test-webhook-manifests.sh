@@ -55,3 +55,53 @@ trap 'rm -f "$render_dir/default.yaml" "$render_dir/dev.yaml"; rmdir "$render_di
 
 echo "Default manifests contain no admission resources or webhook flags."
 echo "Development manifests enable both validators and retain the certificate mount and admission policies."
+
+csv="bundle/manifests/storage-based-remediation.clusterserviceversion.yaml"
+"$YQ" eval-all --exit-status \
+  '[select(.kind == "ClusterServiceVersion")] | length == 1' \
+  bundle/manifests/*.yaml > /dev/null
+"$YQ" eval-all --exit-status \
+  '[select(.kind == "ValidatingWebhookConfiguration" or .kind == "MutatingWebhookConfiguration")] | length == 0' \
+  bundle/manifests/*.yaml > /dev/null
+"$YQ" --exit-status \
+  '.spec.webhookdefinitions[0] as $webhook |
+   [(.spec.webhookdefinitions | length == 1),
+    ($webhook.type == "ValidatingAdmissionWebhook"),
+    ($webhook.failurePolicy == "Ignore"),
+    ($webhook.deploymentName == "sbr-operator-controller-manager"),
+    ($webhook.containerPort == 443),
+    ($webhook.targetPort == 9443),
+    ($webhook.admissionReviewVersions | length == 1),
+    ($webhook.admissionReviewVersions[0] == "v1"),
+    ($webhook.sideEffects == "None"),
+    ($webhook.generateName == "vstoragebasedremediation.kb.io"),
+    ($webhook.webhookPath == "/validate-storage-based-remediation-medik8s-io-v1alpha1-storagebasedremediation"),
+    ($webhook.rules | length == 1),
+    ($webhook.rules[0].apiGroups | length == 1),
+    ($webhook.rules[0].apiGroups[0] == "storage-based-remediation.medik8s.io"),
+    ($webhook.rules[0].apiVersions | length == 1),
+    ($webhook.rules[0].apiVersions[0] == "v1alpha1"),
+    ($webhook.rules[0].resources | length == 1),
+    ($webhook.rules[0].resources[0] == "storagebasedremediations"),
+    ($webhook.rules[0].operations | length == 2),
+    ($webhook.rules[0].operations | contains(["CREATE", "UPDATE"]))] | all' \
+  "$csv" > /dev/null
+"$YQ" --exit-status \
+  '.spec.webhookdefinitions[0].deploymentName as $deployment |
+   [.spec.install.spec.deployments[] | select(.name == $deployment)] | length == 1' \
+  "$csv" > /dev/null
+"$YQ" --exit-status \
+  '.spec.install.spec.deployments[] | select(.name == "sbr-operator-controller-manager") |
+   (.spec.template.spec.volumes | length == 0)' \
+  "$csv" > /dev/null
+"$YQ" --exit-status \
+  '.spec.install.spec.deployments[] | select(.name == "sbr-operator-controller-manager") |
+   .spec.template.spec.containers[] | select(.name == "manager") |
+   . as $manager |
+   [($manager.args | contains(["--enable-remediation-webhook=true"])),
+    ([$manager.args[] | select(test("enable-config-webhook|enable-webhooks"))] | length == 0),
+    ($manager.volumeMounts | length == 0),
+    ([$manager.ports[] | select(.name == "webhook-server" and .containerPort == 9443)] | length == 1)] | all' \
+  "$csv" > /dev/null
+
+echo "The bundle declares only remediation admission through OLM and has no manual certificate mount."

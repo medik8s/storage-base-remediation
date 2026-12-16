@@ -1,6 +1,8 @@
 # Admission Webhook Validation
 
-The SBR Operator includes a ValidatingAdmissionWebhook that performs validation checks on StorageBasedRemediationConfig resources at admission time (when they are created or updated via the Kubernetes API).
+The production installation through Operator Lifecycle Manager (OLM) validates namespaces for `StorageBasedRemediation` CREATE and UPDATE requests.
+The development overlay also enables `StorageBasedRemediationConfig` validation.
+The controller Gate enforces namespace trust in every installation, regardless of webhook health.
 
 ## Features
 
@@ -91,8 +93,9 @@ The CRD set list rejects duplicate keys. The item pattern checks label-key synta
 The webhook also enforces the exact 253-character prefix limit.
 This prefix check requires the installed and enabled configuration webhook.
 The CRD alone permits some longer prefixes.
-The installed webhook uses `failurePolicy: Fail`.
-Default manager and bundle settings disable webhooks. This API change does not change those settings.
+The development config webhook uses `failurePolicy: Fail`.
+The production bundle enables only the remediation webhook with `failurePolicy: Ignore`.
+The default deployment enables neither webhook.
 Admission does not check whether selected Nodes have these labels.
 BlockPerNode defines the API only. The operator does not implement this mode or apply `ioTimeout` to running agents.
 See the [API contract](sbr-config-user-guide.md#storage-mode-and-duration-api) for defaults and bounds.
@@ -122,22 +125,41 @@ Current selector: map[node-role.kubernetes.io/worker:], Conflicting selector: ma
 
 ## Configuration
 
-The webhook is automatically deployed with the operator. The webhook configuration includes:
+The production bundle declares one ClusterServiceVersion (CSV) `spec.webhookdefinitions` entry.
+OLM creates the Service and the validating admission configuration.
+The entry uses these settings:
 
-- **Path**: `/validate-storage-based-remediation-medik8s-io-v1alpha1-storagebasedremediationconfig`
-- **Operations**: CREATE, UPDATE
-- **Failure Policy**: Fail (rejects on webhook failures)
-- **Side Effects**: None
+- **Path**: `/validate-storage-based-remediation-medik8s-io-v1alpha1-storagebasedremediation`.
+- **Operations**: CREATE and UPDATE.
+- **Failure policy**: Ignore.
+- **Side effects**: None.
+- **Server port**: 9443, through Service port 443.
+
+The production deployment sets `--enable-remediation-webhook=true`.
+It leaves `--enable-config-webhook` at its false default.
+An unavailable remediation webhook does not stop API requests.
+The controller Gate still excludes requests from untrusted namespaces.
+
+The development overlay sets both flags to true.
+Its additional config entry uses `/validate-storage-based-remediation-medik8s-io-v1alpha1-storagebasedremediationconfig` and `failurePolicy: Fail`.
+The default deployment contains no admission resources and sets neither flag.
 
 ## Certificates
 
-The webhook requires TLS certificates for secure communication with the Kubernetes API server. These can be managed through:
+OLM generates and mounts the production certificates at `/tmp/k8s-webhook-server/serving-certs`.
+It injects the CA bundle into the admission configuration.
+It rotates certificates every two years and redeploys the operator.
+The operator adds no certificate-management code for this installation.
+The production CSV contains no manual Secret volume or certificate mount.
+OLM provides this certificate flow on any cluster where it runs.
 
-1. **Self-signed certificates** (development/testing)
-2. **cert-manager** (recommended for production)
-3. **Manual certificate management**
+The live installation must confirm the mounted certificate filename.
+OLM documentation names it `tls.cert`, but the Kubebuilder server expects `tls.crt`.
+This filename check remains a live verification item.
 
-See the [cert-manager documentation](https://cert-manager.io/) for production certificate management.
+The development overlay retains its existing script-managed `webhook-server-certs` Secret.
+Its certificate procedures remain separate from OLM.
+See the [development installation instructions](../README.md#admission-development-installation).
 
 ## Troubleshooting
 
@@ -163,33 +185,43 @@ See the [cert-manager documentation](https://cert-manager.io/) for production ce
 
 ### Certificate Issues
 
-1. Verify webhook service exists:
+For an OLM installation, inspect the Service and certificate Secret that OLM created for the CSV deployment.
+Check the mounted filenames in the running operator Pod.
+Do not replace OLM-managed certificates with the development certificate script.
+
+For the development overlay:
+
+1. Check the webhook Service:
 
    ```bash
-   kubectl get service -n sbr-operator-system webhook-service
+   kubectl get service -n sbr-operator-system sbr-operator-webhook-service
    ```
 
-2. Check certificate secret:
+2. Check the certificate Secret:
 
    ```bash
    kubectl get secret -n sbr-operator-system webhook-server-certs
    ```
 
-### Bypassing Validation (Emergency)
+### Admission Availability
 
-If the webhook is preventing legitimate operations, you can temporarily disable it:
+The production remediation webhook uses `failurePolicy: Ignore`.
+API requests can continue when that webhook is unavailable.
+The controller Gate still excludes requests from untrusted namespaces.
+Removing an admission configuration does not disable the Gate.
 
-```bash
-kubectl delete validatingwebhookconfiguration vstoragebasedremediationconfig.kb.io
-```
-
-**⚠️ Warning**: This disables validation entirely. Re-enable as soon as possible.
+The development config webhook uses `failurePolicy: Fail`.
+Use the documented development certificate recovery procedure if that webhook cannot serve requests.
+Do not replace OLM-managed resources with development resources.
 
 ## Implementation Details
 
 The webhook is implemented in:
-- `api/v1alpha1/storagebasedremediationconfig_webhook.go` - Webhook validation logic
-- `config/webhook/` - Kubernetes webhook configuration
-- `cmd/main.go` - Webhook registration with manager
+- `api/v1alpha1/storagebasedremediation_webhook.go` - Remediation namespace validation.
+- `api/v1alpha1/storagebasedremediationconfig_webhook.go` - Config validation.
+- `config/manifests/` - Production inputs for SDK conversion into the CSV.
+- `config/dev-webhook/` - Development admission configuration and certificate mount.
+- `cmd/main.go` and `cmd/webhook_setup.go` - Independent registration controls.
 
-The validation uses the same business logic as the SBR agent for consistent slot assignment behavior. 
+Both validators use the shared namespace trust rules.
+The config validator also checks its resource specification.
