@@ -99,7 +99,14 @@ func TestRegisteredConfigDeletionBoundary(t *testing.T) {
 					for i := range jobs.Items {
 						job := &jobs.Items[i]
 						if job.Status.Succeeded == 0 {
+							completedAt := metav1.Now()
 							job.Status.Succeeded = 1
+							job.Status.StartTime = &completedAt
+							job.Status.CompletionTime = &completedAt
+							job.Status.Conditions = []batchv1.JobCondition{
+								{Type: batchv1.JobSuccessCriteriaMet, Status: corev1.ConditionTrue},
+								{Type: batchv1.JobComplete, Status: corev1.ConditionTrue},
+							}
 							if err := f.client.Status().Update(f.ctx, job); err != nil {
 								t.Fatal(err)
 							}
