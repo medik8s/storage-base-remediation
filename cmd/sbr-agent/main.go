@@ -18,11 +18,11 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -35,7 +35,6 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/go-logr/zapr"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
@@ -51,6 +50,10 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+
+	configv1 "github.com/openshift/api/config/v1"
 
 	"github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
 	"github.com/medik8s/storage-based-remediation/v5/internal/agent"
@@ -60,6 +63,7 @@ import (
 	"github.com/medik8s/storage-based-remediation/v5/internal/mocks"
 	"github.com/medik8s/storage-based-remediation/v5/internal/retry"
 	"github.com/medik8s/storage-based-remediation/v5/internal/sbdprotocol"
+	"github.com/medik8s/storage-based-remediation/v5/internal/tlspolicy"
 	"github.com/medik8s/storage-based-remediation/v5/internal/version"
 	"github.com/medik8s/storage-based-remediation/v5/internal/watchdog"
 )
@@ -70,6 +74,7 @@ import (
 // +kubebuilder:rbac:groups=storage-based-remediation.medik8s.io,resources=storagebasedremediationconfigs/status,verbs=get
 // +kubebuilder:rbac:groups=storage-based-remediation.medik8s.io,resources=storagebasedremediations,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=storage-based-remediation.medik8s.io,resources=storagebasedremediations/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=config.openshift.io,resources=apiservers,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;update;patch
@@ -501,7 +506,6 @@ type SBRAgent struct {
 	selfFenceDetected   bool
 	selfFenceMutex      sync.RWMutex
 	metricsPort         int
-	metricsServer       *http.Server
 
 	// Node mapping for hash-based slot assignment (always enabled)
 	nodeManager      *sbdprotocol.NodeManager // Shared node manager for both devices
@@ -603,6 +607,7 @@ func NewSBRAgentWithWatchdog(
 	restConfig *rest.Config,
 	controllerNamespace string,
 	detectOnlyMode bool,
+	policy *tlspolicy.Policy,
 ) (*SBRAgent, error) {
 	// Input validation
 	if wd == nil {
@@ -720,7 +725,7 @@ func NewSBRAgentWithWatchdog(
 	sbrAgent.peerMonitor = newPeerMonitor(sbrTimeoutSeconds, nodeID, sbrAgent.nodeManager, logger)
 
 	// Initialize metrics
-	sbrAgent.initMetrics()
+	registerAgentMetrics()
 
 	podNamespace := os.Getenv("POD_NAMESPACE")
 	if *sbrConfigNameFlag != "" {
@@ -758,7 +763,7 @@ func NewSBRAgentWithWatchdog(
 		}
 	}
 
-	if err := sbrAgent.initializeControllerManager(); err != nil {
+	if err := sbrAgent.initializeControllerManager(policy); err != nil {
 		return nil, fmt.Errorf("failed to initialize controller manager: %w", err)
 	}
 	sbrAgent.recorder = sbrAgent.controllerManager.GetEventRecorderFor("sbr-agent")
@@ -775,36 +780,28 @@ func NewSBRAgentWithWatchdog(
 	return sbrAgent, nil
 }
 
-// initMetrics initializes Prometheus metrics and starts the metrics server
-func (s *SBRAgent) initMetrics() {
-	// Register all metrics with the default registry only once
+// Both HTTPS listeners use the controller-runtime registry.
+func registerAgentMetrics() {
 	metricsOnce.Do(func() {
-		prometheus.MustRegister(agentHealthyGauge)
-		prometheus.MustRegister(sbrIOErrorsCounter)
-		prometheus.MustRegister(watchdogPetsCounter)
-		prometheus.MustRegister(peerStatusGaugeVec)
-		prometheus.MustRegister(selfFencedCounter)
+		metrics.Registry.MustRegister(agentHealthyGauge, sbrIOErrorsCounter, watchdogPetsCounter,
+			peerStatusGaugeVec, selfFencedCounter)
 	})
-
-	// Initialize agent healthy status to 1 (healthy by default)
 	agentHealthyGauge.Set(1)
+}
 
-	// Set up the HTTP server for metrics
-	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.Handler())
-
-	s.metricsServer = &http.Server{
-		Addr:    fmt.Sprintf(":%d", s.metricsPort),
-		Handler: mux,
+func agentMetricsOptions(port int, policy *tlspolicy.Policy) metricsserver.Options {
+	opts := metricsserver.Options{
+		SecureServing: true,
+		BindAddress:   fmt.Sprintf(":%d", port),
+		CertDir:       agent.MetricsCertDir,
+		TLSOpts: []func(*tls.Config){func(c *tls.Config) {
+			c.NextProtos = []string{"http/1.1"}
+		}},
 	}
-
-	// Start the metrics server in a goroutine
-	go func() {
-		logger.Info("Starting Prometheus metrics server", "port", s.metricsPort)
-		if err := s.metricsServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			logger.Error(err, "Metrics server failed", "port", s.metricsPort)
-		}
-	}()
+	if policy != nil {
+		opts.TLSOpts = append(opts.TLSOpts, policy.Configure)
+	}
+	return opts
 }
 
 // initializeSBRDevices opens and initializes the SBR block devices.
@@ -1536,18 +1533,6 @@ func (s *SBRAgent) Stop() error {
 	// Stop node manager coordination
 	if s.nodeManagerStop != nil {
 		close(s.nodeManagerStop)
-	}
-
-	// Stop metrics server if running
-	if s.metricsServer != nil {
-		logger.Info("Stopping metrics server")
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer shutdownCancel()
-		if err := s.metricsServer.Shutdown(shutdownCtx); err != nil {
-			logger.Error(err, "Failed to shutdown metrics server gracefully")
-		} else {
-			logger.Info("Metrics server stopped gracefully")
-		}
 	}
 
 	// Close SBR devices last (after all operations complete)
@@ -2529,6 +2514,9 @@ func initializeKubernetesClients(kubeconfigPath string) (client.Client, kubernet
 		return nil, nil, fmt.Errorf("failed to add v1 types to scheme: %w", err)
 	}
 
+	if err := configv1.Install(scheme); err != nil {
+		return nil, nil, fmt.Errorf("register OpenShift TLS policy: %w", err)
+	}
 	// Create controller-runtime client for CR operations
 	k8sClient, err := client.New(config, client.Options{Scheme: scheme})
 	if err != nil {
@@ -2545,7 +2533,7 @@ func initializeKubernetesClients(kubeconfigPath string) (client.Client, kubernet
 }
 
 // initializeControllerManager initializes the controller manager for StorageBasedRemediation reconciliation
-func (s *SBRAgent) initializeControllerManager() error {
+func (s *SBRAgent) initializeControllerManager(policy *tlspolicy.Policy) error {
 	// Get Kubernetes config
 
 	var err error
@@ -2561,8 +2549,13 @@ func (s *SBRAgent) initializeControllerManager() error {
 	ctrl.SetLogger(logger)
 
 	// Create controller-runtime manager options
+	scheme := s.getScheme()
+	if err := configv1.Install(scheme); err != nil {
+		return fmt.Errorf("register OpenShift TLS policy: %w", err)
+	}
 	options := ctrl.Options{
-		Scheme: s.getScheme(),
+		Scheme:  scheme,
+		Metrics: agentMetricsOptions(controller.RuntimeMetricsPort, policy),
 	}
 	// Note: Namespace filtering is handled by the reconciler's RBAC and client configuration
 
@@ -2572,6 +2565,20 @@ func (s *SBRAgent) initializeControllerManager() error {
 		return fmt.Errorf("failed to create controller-runtime manager: %w", err)
 	}
 
+	if policy != nil {
+		if err := policy.Watch(mgr); err != nil {
+			return fmt.Errorf("watch agent TLS policy: %w", err)
+		}
+	}
+	if s.metricsPort != controller.RuntimeMetricsPort {
+		agentServer, err := metricsserver.NewServer(agentMetricsOptions(s.metricsPort, policy), config, mgr.GetHTTPClient())
+		if err != nil {
+			return fmt.Errorf("create agent metrics server: %w", err)
+		}
+		if err := mgr.Add(agentServer); err != nil {
+			return fmt.Errorf("register agent metrics server: %w", err)
+		}
+	}
 	s.controllerManager = mgr
 
 	// Add StorageBasedRemediation controller to the manager
@@ -2883,6 +2890,15 @@ func main() {
 		logger.Info("Kubernetes clients initialized successfully for fencing operations")
 	}
 
+	// Resolve the initial policy before opening the watchdog.
+	fetchCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	policy, err := tlspolicy.Load(fetchCtx, k8sClient)
+	cancel()
+	if err != nil {
+		logger.Error(err, "Failed to load agent TLS policy")
+		os.Exit(1)
+	}
+
 	// Create SBR agent (hash mapping is always enabled)
 	var wd mocks.WatchdogInterface
 	if *detectOnlyMode {
@@ -2946,6 +2962,7 @@ func main() {
 		nil,
 		os.Getenv("POD_NAMESPACE"),
 		*detectOnlyMode,
+		policy,
 	)
 	if err != nil {
 		logger.Error(err, "Failed to create SBR agent",

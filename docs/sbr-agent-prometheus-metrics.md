@@ -22,7 +22,7 @@ The SBR Agent now exposes Prometheus metrics to provide observability into its h
 
 ### Command Line Flag
 
-- `--metrics-port`: Port for Prometheus metrics endpoint (default: 8080)
+- `--metrics-port`: Port for Prometheus metrics endpoint (default: 8082)
 
 ### Environment Variables
 
@@ -68,10 +68,10 @@ The metrics port can also be configured through environment variables if needed 
 
 ## Metrics Endpoint
 
-The metrics are exposed via HTTP at:
+The metrics are served over HTTPS at the default Service address.
 
 ```text
-http://localhost:8080/metrics
+https://sbr-agent-metrics.sbr-system.svc:8082/metrics
 ```
 
 ### Example Output
@@ -104,57 +104,21 @@ sbr_self_fenced_total 0
 
 ### Deploy Metrics Service and ServiceMonitor
 
-Deploy the Service and ServiceMonitor resources for Prometheus integration:
+On OpenShift, adjust the namespace and TLS server name in the example to
+match the agent namespace. The Service requests a serving certificate from
+the service CA. The ServiceMonitor uses the same CA to verify the agent.
 
 ```bash
-# Deploy the metrics service and ServiceMonitor
-kubectl apply -f deploy/sbr-agent-metrics.yaml
-
-# Verify the service is created
-kubectl get service -n sbr-operator-system sbr-agent-metrics
-
-# Verify the ServiceMonitor is created (requires Prometheus Operator)
-kubectl get servicemonitor -n sbr-operator-system sbr-agent
+kubectl apply -f config/prometheus/sbr-agent-metrics.yaml
+kubectl get service -n sbr-system sbr-agent-metrics
+kubectl get servicemonitor -n sbr-system sbr-agent
 ```
 
-### Update SBR Agent DaemonSet
-
-If your SBR Agent DaemonSet doesn't expose the metrics port, update it to include the metrics port:
-
-```yaml
-# Add to the sbr-agent container in your DaemonSet spec
-spec:
-  template:
-    spec:
-      containers:
-      - name: sbr-agent
-        # ... existing configuration ...
-        args:
-        - "--metrics-port=8080"  # Add this argument
-        # ... other arguments ...
-        ports:
-        - name: metrics
-          containerPort: 8080
-          protocol: TCP
-```
-
-### Complete Deployment Example
-
-```bash
-# 1. Deploy the SBR system namespace
-kubectl apply -f deploy/sbr-operator-system-namespace.yaml
-
-# 2. Deploy the SBR Agent DaemonSet
-kubectl apply -f deploy/sbr-agent-daemonset-simple.yaml
-
-# 3. Deploy the metrics service and ServiceMonitor
-kubectl apply -f deploy/sbr-agent-metrics.yaml
-
-# 4. Verify deployment
-kubectl get pods -n sbr-operator-system
-kubectl get services -n sbr-operator-system
-kubectl get servicemonitor -n sbr-operator-system
-```
+The agent mounts the optional `sbr-agent-metrics-tls` Secret. If the
+certificate is absent at startup, the agent uses a self-signed certificate.
+In that case, restart the agents through your normal rollout process once
+the Secret is ready. Outside OpenShift, supply a TLS Secret and configure
+the scraper with the corresponding CA.
 
 ## Prometheus Configuration
 
@@ -164,19 +128,21 @@ Add this to your Prometheus configuration to scrape SBR Agent metrics:
 ```yaml
 scrape_configs:
   - job_name: 'sbr-agent'
+    scheme: https
+    tls_config:
+      ca_file: /etc/prometheus/service-ca.crt
+      server_name: sbr-agent-metrics.sbr-system.svc
     static_configs:
-      - targets: ['node1:8080', 'node2:8080', 'node3:8080']
+      - targets: ['sbr-agent-metrics.sbr-system.svc:8082']
     scrape_interval: 15s
     metrics_path: /metrics
 ```
 
 ### Kubernetes ServiceMonitor
-For Kubernetes deployments with the Prometheus Operator, the ServiceMonitor in `deploy/sbr-agent-metrics.yaml` provides:
+For Kubernetes deployments with the Prometheus Operator, the ServiceMonitor in `config/prometheus/sbr-agent-metrics.yaml` provides:
 
 - **Automatic Discovery**: Prometheus automatically discovers SBR Agent pods
-- **Label Enrichment**: Adds node, pod, namespace, and host_ip labels
-- **Metric Filtering**: Only collects SBR-related metrics (`sbr_*`)
-- **Proper Job Labeling**: Sets job label to `sbr-agent`
+- **Label Enrichment**: Adds node, pod, and namespace labels
 
 ## Alerting Rules
 
@@ -226,19 +192,20 @@ groups:
 ### Check Metrics Availability
 
 ```bash
-# Test metrics endpoint from within the cluster
-kubectl exec -n sbr-operator-system <sbr-agent-pod> -- curl -s http://localhost:8080/metrics
+# Forward the Service in one terminal
+kubectl port-forward -n sbr-system service/sbr-agent-metrics 8082:8082
 
-# Port-forward to access metrics locally
-kubectl port-forward -n sbr-operator-system <sbr-agent-pod> 8080:8080
-curl http://localhost:8080/metrics
+# Verify the certificate and fetch metrics in another terminal
+kubectl get configmap -n sbr-system openshift-service-ca.crt -o jsonpath='{.data.service-ca\.crt}' > service-ca.crt
+curl --cacert service-ca.crt --resolve sbr-agent-metrics.sbr-system.svc:8082:127.0.0.1 \
+  https://sbr-agent-metrics.sbr-system.svc:8082/metrics
 ```
 
 ### Verify ServiceMonitor Discovery
 
 ```bash
 # Check if Prometheus discovered the ServiceMonitor
-kubectl get servicemonitor -n sbr-operator-system sbr-agent -o yaml
+kubectl get servicemonitor -n sbr-system sbr-agent -o yaml
 
 # Check Prometheus targets (if accessible)
 # Look for sbr-agent job in Prometheus UI under Status > Targets
@@ -247,7 +214,7 @@ kubectl get servicemonitor -n sbr-operator-system sbr-agent -o yaml
 ### Common Issues
 
 1. **ServiceMonitor not discovered**: Ensure Prometheus Operator is installed and has proper RBAC
-2. **No metrics scraped**: Verify SBR Agent is exposing metrics on port 8080
+2. **No metrics scraped**: Verify SBR Agent is exposing metrics over HTTPS on port 8082
 3. **Missing node labels**: Check that the Service selector matches the DaemonSet pod labels
 
 ## Implementation Details
@@ -265,4 +232,4 @@ kubectl get servicemonitor -n sbr-operator-system sbr-agent -o yaml
 All metrics are thread-safe and can be updated from multiple goroutines (watchdog loop, SBD device loop, heartbeat loop, peer monitor loop).
 
 ### Graceful Shutdown
-The metrics HTTP server is gracefully shut down when the SBR Agent stops, with a 5-second timeout. 
+The controller manager shuts down both HTTPS servers when the agent stops.

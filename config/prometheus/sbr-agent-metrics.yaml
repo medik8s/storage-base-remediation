@@ -3,6 +3,8 @@ apiVersion: v1
 kind: Service
 metadata:
   name: sbr-agent-metrics
+  annotations:
+    service.beta.openshift.io/serving-cert-secret-name: sbr-agent-metrics-tls
   namespace: sbr-system
   labels:
     app: sbr-agent
@@ -14,8 +16,8 @@ spec:
     app: sbr-agent
   ports:
   - name: metrics
-    port: 8080
-    targetPort: 8080
+    port: 8082
+    targetPort: agent-metrics
     protocol: TCP
   publishNotReadyAddresses: true  # Include pods that are not ready
 
@@ -37,7 +39,13 @@ spec:
   - port: metrics
     interval: 30s
     path: /metrics
-    scheme: http
+    scheme: https
+    tlsConfig:
+      serverName: sbr-agent-metrics.sbr-system.svc
+      ca:
+        configMap:
+          name: openshift-service-ca.crt
+          key: service-ca.crt
     honorLabels: true
     # Add additional labels to identify the source
     relabelings:

@@ -28,6 +28,7 @@ The SBR Operator system consists of two main components with distinct security r
 
 | Resource | Verbs | Justification |
 | -------- | ----- | ------------- |
+| `apiservers.config.openshift.io` | get, list, watch | Reload TLS policy on agent metrics listeners |
 | `pods` | `get`, `list` | Read own pod information to determine node name and metadata |
 | `nodes` | `get`, `list`, `watch` | Read-only access to resolve node names to node IDs for SBR operations |
 | `events` | `create`, `patch` | Emit observability events for monitoring and debugging |

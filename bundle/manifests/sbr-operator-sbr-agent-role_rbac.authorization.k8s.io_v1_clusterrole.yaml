@@ -37,6 +37,14 @@ rules:
   - get
   - list
 - apiGroups:
+  - config.openshift.io
+  resources:
+  - apiservers
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - storage-based-remediation.medik8s.io
   resources:
   - storagebasedremediationconfigs

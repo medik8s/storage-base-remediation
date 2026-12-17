@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -41,12 +42,17 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	configv1 "github.com/openshift/api/config/v1"
 
 	medik8sv1alpha1 "github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
 	"github.com/medik8s/storage-based-remediation/v5/internal/agent"
 	"github.com/medik8s/storage-based-remediation/v5/internal/blockdevice"
+	"github.com/medik8s/storage-based-remediation/v5/internal/controller"
 	mocks "github.com/medik8s/storage-based-remediation/v5/internal/mocks"
 	"github.com/medik8s/storage-based-remediation/v5/internal/sbdprotocol"
+	"github.com/medik8s/storage-based-remediation/v5/internal/tlspolicy"
 	testutils "github.com/medik8s/storage-based-remediation/v5/test/utils"
 )
 
@@ -173,7 +179,7 @@ func createTestSBRAgentWithFileLocking(t *testing.T, nodeName string, metricsPor
 	agent, err := NewSBRAgentWithWatchdog(mockWatchdog, sbrPath, nodeName, "test-cluster", 1,
 		1*time.Second, 1*time.Second, 1*time.Second, 1*time.Second, 30, "panic", metricsPort,
 		10*time.Minute, fileLockingEnabled, 2*time.Second,
-		testutils.NewFakeClient(t), &rest.Config{}, createManagerPrefix(), false)
+		testutils.NewFakeClient(t), &rest.Config{}, createManagerPrefix(), false, nil)
 	if err != nil {
 		t.Fatalf("Failed to create SBR agent: %v", err)
 	}
@@ -209,7 +215,7 @@ func TestWatchdogClosedWhenShutdownSignalReceived(t *testing.T) {
 	agent, err := NewSBRAgentWithWatchdog(mockWatchdog, sbrPath, "test-node", "test-cluster", 1,
 		1*time.Second, 1*time.Second, 1*time.Second, 1*time.Second, 30, "panic", 555,
 		10*time.Minute, true, 2*time.Second,
-		testutils.NewFakeClient(t), &rest.Config{}, createManagerPrefix(), false)
+		testutils.NewFakeClient(t), &rest.Config{}, createManagerPrefix(), false, nil)
 	if err != nil {
 		t.Fatalf("Failed to create SBR agent: %v", err)
 	}
@@ -551,7 +557,7 @@ func TestSBRAgent_NewSBRAgent(t *testing.T) {
 	invalidWatchdog := mocks.NewMockWatchdog("")
 	_, err := NewSBRAgentWithWatchdog(invalidWatchdog, "/dev/invalid-sbr", "", "test-cluster", 0, 0, 0, 0, 0, 0,
 		"invalid", 8087, 10*time.Minute, true, 2*time.Second, testutils.NewFakeClient(t),
-		&rest.Config{}, createManagerPrefix(), false)
+		&rest.Config{}, createManagerPrefix(), false, nil)
 	if err == nil {
 		t.Error("Expected error for invalid configuration")
 	}
@@ -731,7 +737,7 @@ func BenchmarkSBRAgent_WriteHeartbeat(b *testing.B) {
 
 	agent, err := NewSBRAgentWithWatchdog(mockWatchdog, sbrPath, "test-node", "test-cluster", 1,
 		30*time.Second, 5*time.Second, 15*time.Second, 5*time.Second, 30, "panic", 8080,
-		10*time.Minute, true, 2*time.Second, testutils.NewFakeClient(b), &rest.Config{}, createManagerPrefix(), false)
+		10*time.Minute, true, 2*time.Second, testutils.NewFakeClient(b), &rest.Config{}, createManagerPrefix(), false, nil)
 	if err != nil {
 		b.Fatalf("Failed to create agent: %v", err)
 	}
@@ -760,7 +766,7 @@ func BenchmarkSBRAgent_ReadPeerHeartbeat(b *testing.B) {
 
 	agent, err := NewSBRAgentWithWatchdog(mockWatchdog, sbrPath, "test-node", "test-cluster", 1,
 		30*time.Second, 5*time.Second, 15*time.Second, 5*time.Second, 30, "panic", 8080,
-		10*time.Minute, true, 2*time.Second, testutils.NewFakeClient(b), &rest.Config{}, createManagerPrefix(), false)
+		10*time.Minute, true, 2*time.Second, testutils.NewFakeClient(b), &rest.Config{}, createManagerPrefix(), false, nil)
 	if err != nil {
 		b.Fatalf("Failed to create agent: %v", err)
 	}
@@ -961,7 +967,7 @@ func TestSBRAgent_FileLockingConfiguration(t *testing.T) {
 		// Try to create agent with empty SBR device path should fail
 		_, err := NewSBRAgentWithWatchdog(mockWatchdog, "", "test-node", "test-cluster", 1,
 			1*time.Second, 1*time.Second, 1*time.Second, 1*time.Second, 30, "panic", 8202, 10*time.Minute, false,
-			2*time.Second, testutils.NewFakeClient(t), &rest.Config{}, createManagerPrefix(), false)
+			2*time.Second, testutils.NewFakeClient(t), &rest.Config{}, createManagerPrefix(), false, nil)
 		if err == nil {
 			t.Error("Expected error when creating agent with empty SBR device path")
 		}
@@ -1105,7 +1111,7 @@ var _ = Describe("Fence flow with real SBR agent", func() {
 				agent, err := NewSBRAgentWithWatchdog(mockWatchdog, sbrPath, "worker-1", "test-cluster", worker1ID,
 					1*time.Second, 1*time.Second, 1*time.Second, 1*time.Second, fenceFlowSBRTimeout, "panic", fenceFlowMetricsPort,
 					10*time.Minute, true, 2*time.Second,
-					k8sClient, cfg, createManagerPrefix(), false)
+					k8sClient, cfg, createManagerPrefix(), false, nil)
 				Expect(err).NotTo(HaveOccurred())
 				agent.setSBRDevices(mockHeartbeatDevice, mockFenceDevice)
 				startFenceFlowAgent(agent)
@@ -1232,7 +1238,7 @@ var _ = Describe("Fence flow with real SBR agent", func() {
 			agent, err := NewSBRAgentWithWatchdog(mockWatchdog, sbrPath, "worker-1", "test-cluster", worker1ID,
 				1*time.Second, 1*time.Second, 1*time.Second, 1*time.Second, fenceFlowSBRTimeout, "panic", detectOnlyMetricsPort,
 				10*time.Minute, true, 2*time.Second,
-				k8sClient, cfg, createManagerPrefix(), true)
+				k8sClient, cfg, createManagerPrefix(), true, nil)
 			Expect(err).NotTo(HaveOccurred())
 			agent.recorder = mockRecorder
 			agent.recorderObject = recorderObject
@@ -1300,7 +1306,7 @@ var _ = Describe("Fence flow with real SBR agent", func() {
 			agent, err = NewSBRAgentWithWatchdog(mockWatchdog, sbrPath, "worker-1", "test-cluster", worker1ID,
 				1*time.Second, 1*time.Second, 1*time.Second, 1*time.Second, fenceFlowSBRTimeout, rebootMethod, fenceFlowUnhealthyMetricsPort,
 				10*time.Minute, true, 2*time.Second,
-				c, cfg, controllerNamespace, false)
+				c, cfg, controllerNamespace, false, nil)
 			Expect(err).NotTo(HaveOccurred())
 			agent.recorder = mockRecorder
 			agent.recorderObject = recorderObject
@@ -1511,7 +1517,7 @@ func TestSlot1Cleanup_ClearWhenAssignedToDifferentNodeID(t *testing.T) {
 		"test-cluster",
 		1, 1*time.Second, 1*time.Second, 1*time.Second, 1*time.Second,
 		30, "panic", 8888, 10*time.Minute, true, 2*time.Second,
-		k8sClient, &rest.Config{}, createManagerPrefix(), false,
+		k8sClient, &rest.Config{}, createManagerPrefix(), false, nil,
 	)
 	if err != nil {
 		t.Fatalf("Failed to create agent: %v", err)
@@ -1555,7 +1561,7 @@ func TestSlot1Cleanup_PreserveWhenAssignedToNodeID1(t *testing.T) {
 		"test-cluster",
 		1, 1*time.Second, 1*time.Second, 1*time.Second, 1*time.Second,
 		30, "panic", 8888, 10*time.Minute, true, 2*time.Second,
-		k8sClient, &rest.Config{}, createManagerPrefix(), false,
+		k8sClient, &rest.Config{}, createManagerPrefix(), false, nil,
 	)
 	if err != nil {
 		t.Fatalf("Failed to create agent: %v", err)
@@ -1603,7 +1609,7 @@ func TestSlot1Cleanup_UseNodeManagerLocking(t *testing.T) {
 		30, "panic", 8888, 10*time.Minute,
 		true, // fileLockingEnabled
 		2*time.Second,
-		k8sClient, &rest.Config{}, createManagerPrefix(), false,
+		k8sClient, &rest.Config{}, createManagerPrefix(), false, nil,
 	)
 	if err != nil {
 		t.Fatalf("Failed to create agent: %v", err)
@@ -1652,7 +1658,7 @@ func TestSlot1CleanupWithMockDevice(t *testing.T) {
 			mockWatchdog, heartbeatPath, "test-node", "test-cluster",
 			1, 1*time.Second, 1*time.Second, 1*time.Second, 1*time.Second,
 			30, "panic", 8888, 10*time.Minute, true, 2*time.Second,
-			k8sClient, &rest.Config{}, createManagerPrefix(), false,
+			k8sClient, &rest.Config{}, createManagerPrefix(), false, nil,
 		)
 		if err != nil {
 			t.Fatalf("Failed to create agent: %v", err)
@@ -1690,3 +1696,31 @@ func TestSlot1CleanupWithMockDevice(t *testing.T) {
 		}
 	})
 }
+
+var _ = Describe("Agent metrics HTTPS", func() {
+	It("uses the cluster profile on both metrics ports", func(ctx SpecContext) {
+		scheme := runtime.NewScheme()
+		Expect(configv1.Install(scheme)).To(Succeed())
+		api := &configv1.APIServer{ObjectMeta: metav1.ObjectMeta{Name: "cluster"}}
+		api.Spec.TLSAdherence = configv1.TLSAdherencePolicyStrictAllComponents
+		api.Spec.TLSSecurityProfile = &configv1.TLSSecurityProfile{Type: configv1.TLSProfileModernType}
+		reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(api).Build()
+		policy, err := tlspolicy.Load(ctx, reader)
+		Expect(err).NotTo(HaveOccurred())
+		for _, port := range []int{controller.RuntimeMetricsPort, agent.DefaultMetricsPort} {
+			opts := agentMetricsOptions(port, policy)
+			Expect(opts.SecureServing).To(BeTrue())
+			Expect(opts.BindAddress).To(Equal(fmt.Sprintf(":%d", port)))
+			Expect(opts.CertDir).To(Equal(agent.MetricsCertDir))
+			base := &tls.Config{}
+			for _, opt := range opts.TLSOpts {
+				opt(base)
+			}
+			Expect(base.GetConfigForClient).NotTo(BeNil())
+			cfg, err := base.GetConfigForClient(&tls.ClientHelloInfo{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.MinVersion).To(Equal(uint16(tls.VersionTLS13)))
+			Expect(cfg.NextProtos).To(Equal([]string{"http/1.1"}))
+		}
+	})
+})
