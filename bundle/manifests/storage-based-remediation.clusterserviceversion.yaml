@@ -50,7 +50,7 @@ metadata:
       ]
     capabilities: Basic Install
     categories: OpenShift Optional
-    containerImage: quay.io/medik8s/storage-based-remediation-operator:v5.8.0
+    containerImage: quay.io/medik8s/storage-based-remediation-operator:v5.8.1
     createdAt: ""
     description: Storage-Based Remediation Operator for remediating nodes using storage-based
       fencing (SBD/STONITH).
@@ -453,4 +453,4 @@ spec:
   - image: quay.io/medik8s/storage-based-remediation-agent:v5.8.1
     name: agent
   version: 5.8.1
-  replaces: storage-based-remediation.v0.3.1
+  replaces: storage-based-remediation.v5.8.0
