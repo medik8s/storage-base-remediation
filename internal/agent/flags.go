@@ -114,6 +114,9 @@ const (
 	// DefaultRebootMethod is the default reboot method
 	DefaultRebootMethod = "systemctl-reboot"
 
+	// MetricsCertDir holds the optional serving certificate shared by the metrics listeners.
+	MetricsCertDir = "/var/run/sbr/metrics-tls"
+
 	// DefaultMetricsPort is the default metrics port
 	DefaultMetricsPort = 8082
 

@@ -457,7 +457,14 @@ spec:
 
 ### Prometheus Metrics
 
-The SBR agent exposes metrics on port **8082**:
+The SBR agent serves HTTPS metrics on **8082** and runtime metrics on **8080**.
+Install the Service in config/prometheus/sbr-agent-metrics.yaml before starting agents.
+On OpenShift the service CA provisions the sbr-agent-metrics-tls Secret. Use the
+agent namespace in the ServiceMonitor and its TLS server name. On other platforms,
+supply a TLS Secret with that name and configure the corresponding CA. Agents
+started without a certificate use a self-signed certificate until restarted.
+Mounted serving certificates rotate automatically. Both listeners reload the
+effective cluster TLS policy on new connections.
 
 ```yaml
 sbr_agent_status_healthy          # Agent health (1=healthy, 0=unhealthy)
@@ -664,6 +671,13 @@ spec:
       app: sbr-agent
   endpoints:
   - port: metrics
+    scheme: https
+    tlsConfig:
+      serverName: sbr-agent-metrics.sbr-system.svc
+      ca:
+        configMap:
+          name: openshift-service-ca.crt
+          key: service-ca.crt
     interval: 30s
     path: /metrics
 ```

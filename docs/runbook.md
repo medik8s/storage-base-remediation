@@ -224,7 +224,7 @@ Condition lifecycle: `False` → `True` (peer unhealthy) → `Unknown` (stale, ~
 
 ### 5.4 Prometheus metrics
 
-Default metrics port: **8082** (not 8080 — the Prometheus manifest at `config/prometheus/sbr-agent-metrics.yaml` is outdated).
+The default agent metrics port is **8082**. Both agent and runtime metrics (8080) use HTTPS and share a registry.
 
 | Metric | Meaning |
 |---|---|
@@ -234,7 +234,7 @@ Default metrics port: **8082** (not 8080 — the Prometheus manifest at `config/
 | `sbr_peer_status` | Per-peer liveness (labels: `node_id`, `node_name`, `status`) |
 | `sbr_self_fenced_total` | How many times this agent has self-fenced |
 
-Scrape: agent runs with `hostNetwork: true`; scrape via node IP on port 8082. The operator does not create a Service or PodMonitor automatically.
+For OpenShift scraping, apply the example Service and ServiceMonitor in `config/prometheus/sbr-agent-metrics.yaml`. See [agent metrics](sbr-agent-prometheus-metrics.md) for certificate setup.
 
 ### 5.5 Common problems
 
@@ -252,6 +252,5 @@ Scrape: agent runs with `hostNetwork: true`; scrape via node IP on port 8082. Th
 ## 6. Known doc/code mismatches
 
 - `config/samples/...storagebasedremediation.yaml` has invalid `spec.nodeName`.
-- `docs/sbr-agent-prometheus-metrics.md` lists port 8080; code default (`agent.DefaultMetricsPort`) is **8082**. The container also exposes an unrelated `runtime-metrics` port on 8080 (controller-runtime metrics), which is easy to confuse with the agent's own metrics.
-- `config/prometheus/sbr-agent-metrics.yaml` uses namespace `sbr-system`; adjust to match your deployment.
+- Update the example namespace `sbr-system` and the TLS server name together.
 - The CRD spec no longer has `watchdogTimeout`, `petIntervalMultiple`, `image`, `imagePullPolicy`, `logLevel`, `rebootMethod`, or `iotimeout` fields — some older docs/examples elsewhere in the repo may still reference them.

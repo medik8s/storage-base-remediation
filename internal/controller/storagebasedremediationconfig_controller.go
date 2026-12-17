@@ -1770,6 +1770,7 @@ func getEffectiveWatchdogPath(sbrConfig *medik8sv1alpha1.StorageBasedRemediation
 // Block mode shared storage uses volumeDevices instead, so it is NOT added here.
 func (r *StorageBasedRemediationConfigReconciler) buildVolumeMounts(sbrConfig *medik8sv1alpha1.StorageBasedRemediationConfig) []corev1.VolumeMount {
 	mounts := []corev1.VolumeMount{
+		{Name: "metrics-tls", MountPath: agent.MetricsCertDir, ReadOnly: true},
 		{Name: "sys", MountPath: "/sys", ReadOnly: true},
 		{Name: "proc", MountPath: "/proc", ReadOnly: true},
 	}
@@ -1810,6 +1811,12 @@ func (r *StorageBasedRemediationConfigReconciler) buildVolumeDevices(sbrConfig *
 // buildVolumes builds the volumes for the DaemonSet pod spec
 func (r *StorageBasedRemediationConfigReconciler) buildVolumes(sbrConfig *medik8sv1alpha1.StorageBasedRemediationConfig) []corev1.Volume {
 	volumes := []corev1.Volume{
+		{
+			Name: "metrics-tls",
+			VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+				SecretName: "sbr-agent-metrics-tls", Optional: ptr.To(true),
+			}},
+		},
 		{
 			Name: "sys",
 			VolumeSource: corev1.VolumeSource{
