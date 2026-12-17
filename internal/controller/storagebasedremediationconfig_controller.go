@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/medik8s/common/pkg/boundary"
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -135,6 +136,7 @@ const (
 // StorageBasedRemediationConfigReconciler reconciles a StorageBasedRemediationConfig object
 type StorageBasedRemediationConfigReconciler struct {
 	client.Client
+	Gate     *boundary.Gate
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
 
@@ -606,6 +608,9 @@ func (r *StorageBasedRemediationConfigReconciler) buildBlockInitJob(
 						{
 							Name:  "sbr-device-init",
 							Image: agentImage,
+							Env: []corev1.EnvVar{{
+								Name: boundary.DefaultOperatorNamespaceEnv, Value: r.Gate.Trust().OperatorNamespace(),
+							}},
 							Args: []string{
 								fmt.Sprintf("--%s=true", agent.FlagInit),
 								fmt.Sprintf("--%s=%s", agent.FlagSBRDevice, agent.SharedStorageBlockDevicePath),
@@ -685,6 +690,9 @@ func (r *StorageBasedRemediationConfigReconciler) buildFSInitJob(
 						{
 							Name:  "sbr-device-init",
 							Image: agentImage,
+							Env: []corev1.EnvVar{{
+								Name: boundary.DefaultOperatorNamespaceEnv, Value: r.Gate.Trust().OperatorNamespace(),
+							}},
 							Args: []string{
 								fmt.Sprintf("--%s=true", agent.FlagInit),
 								fmt.Sprintf("--%s=%s", agent.FlagSBRDevice, mountPath),
@@ -823,8 +831,7 @@ func (r *StorageBasedRemediationConfigReconciler) Reconcile(ctx context.Context,
 		return ctrl.Result{}, fmt.Errorf("StorageBasedRemediationConfig validation failed: %w", err)
 	}
 
-	// Note: Node selector overlap validation is now handled by the admission webhook
-	// to provide immediate feedback and prevent invalid configurations from being created
+	// Administrators must avoid overlapping config selectors. Neither controller nor admission checks overlap.
 
 	// Ensure the service account and RBAC resources exist with retry logic
 	// Deploy in the same namespace as the StorageBasedRemediationConfig CR
@@ -1129,8 +1136,11 @@ func (r *StorageBasedRemediationConfigReconciler) runNodeMapCleanupJob(
 					RestartPolicy: corev1.RestartPolicyNever,
 					Containers: []corev1.Container{
 						{
-							Name:    "sbr-cleanup",
-							Image:   "registry.access.redhat.com/ubi9/ubi-minimal:9.8",
+							Name:  "sbr-cleanup",
+							Image: "registry.access.redhat.com/ubi9/ubi-minimal:9.8",
+							Env: []corev1.EnvVar{{
+								Name: boundary.DefaultOperatorNamespaceEnv, Value: r.Gate.Trust().OperatorNamespace(),
+							}},
 							Command: []string{"sh", "-c"},
 							Args: []string{
 								fmt.Sprintf(`
@@ -1472,6 +1482,9 @@ func (r *StorageBasedRemediationConfigReconciler) buildDaemonSet(sbrConfig *medi
 								},
 							},
 							Env: []corev1.EnvVar{
+								{
+									Name: boundary.DefaultOperatorNamespaceEnv, Value: r.Gate.Trust().OperatorNamespace(),
+								},
 								{
 									Name: "NODE_NAME",
 									ValueFrom: &corev1.EnvVarSource{
@@ -2066,6 +2079,9 @@ func (r *StorageBasedRemediationConfigReconciler) filterEvents() predicate.Predi
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *StorageBasedRemediationConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.Gate == nil {
+		return fmt.Errorf("config controller requires a boundary gate")
+	}
 	logger := mgr.GetLogger().WithName("setup").WithValues("controller", "StorageBasedRemediationConfig")
 
 	logger.Info("Setting up StorageBasedRemediationConfig controller")
@@ -2089,7 +2105,7 @@ func (r *StorageBasedRemediationConfigReconciler) SetupWithManager(mgr ctrl.Mana
 		Owns(&batchv1.Job{}).
 		Owns(&networkingv1.NetworkPolicy{}, builder.WithPredicates(networkPolicyPredicates)).
 		Named("sbrconfig").
-		Complete(r)
+		Complete(&GatedConfigReconciler{Gate: r.Gate, Reader: mgr.GetAPIReader(), Next: r})
 
 	//	WithEventFilter(r.filterEvents()).
 

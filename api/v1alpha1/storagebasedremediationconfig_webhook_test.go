@@ -18,6 +18,8 @@ package v1alpha1
 
 import (
 	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // nodeSelectorOverlaps checks if two node selectors could select overlapping sets of nodes
@@ -100,7 +102,7 @@ func isMutuallyExclusiveRole(key string) bool {
 func TestStorageBasedRemediationConfigValidator_ValidateUpdate_VolumeModeImmutability(t *testing.T) {
 	filesystem := SharedStorageVolumeModeFilesystem
 	block := SharedStorageVolumeModeBlock
-	validator := &StorageBasedRemediationConfigValidator{}
+	validator := &StorageBasedRemediationConfigValidator{trust: admissionTestTrust(t)}
 
 	tests := []struct {
 		name    string
@@ -167,12 +169,14 @@ func TestStorageBasedRemediationConfigValidator_ValidateUpdate_VolumeModeImmutab
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			oldObj := &StorageBasedRemediationConfig{
+				ObjectMeta: metav1.ObjectMeta{Name: "config", Namespace: "sbr-operator-system"},
 				Spec: StorageBasedRemediationConfigSpec{
 					SharedStorageVolumeMode: tt.oldMode,
 					SharedStorageClass:      "test-sc",
 				},
 			}
 			newObj := &StorageBasedRemediationConfig{
+				ObjectMeta: metav1.ObjectMeta{Name: "config", Namespace: "sbr-operator-system"},
 				Spec: StorageBasedRemediationConfigSpec{
 					SharedStorageVolumeMode: tt.newMode,
 					SharedStorageClass:      "test-sc",

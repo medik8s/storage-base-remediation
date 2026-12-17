@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/medik8s/common/pkg/boundary"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -96,6 +97,7 @@ var nodeUnschedulableTaint = corev1.Taint{
 // This controller performs actual SBR fencing operations by writing fence messages to the SBR device.
 type SBRRemediationReconciler struct {
 	client.Client
+	Gate     *boundary.Gate
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
 
@@ -820,6 +822,9 @@ func removeTaint(taints *[]corev1.Taint, target corev1.Taint) bool {
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *SBRRemediationReconciler) SetupWithManager(mgr ctrl.Manager, suffix string) error {
+	if r.Gate == nil {
+		return fmt.Errorf("remediation controller requires a boundary gate")
+	}
 	logger := mgr.GetLogger().WithName("setup").WithValues("controller", "StorageBasedRemediation")
 
 	logger.Info("Setting up StorageBasedRemediation controller with fencing capabilities")
@@ -831,7 +836,7 @@ func (r *SBRRemediationReconciler) SetupWithManager(mgr ctrl.Manager, suffix str
 	err := ctrl.NewControllerManagedBy(mgr).
 		For(&medik8sv1alpha1.StorageBasedRemediation{}).
 		Named(controllerName).
-		Complete(r)
+		Complete(&GatedRemediationReconciler{Gate: r.Gate, Reader: mgr.GetAPIReader(), Next: r})
 
 	if err != nil {
 		logger.Error(err, "Failed to setup StorageBasedRemediation controller")

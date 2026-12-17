@@ -1,0 +1,47 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: sbr-operator-validating-webhook-configuration
+webhooks:
+- name: vstoragebasedremediationconfig.kb.io
+  admissionReviewVersions:
+  - v1
+  sideEffects: None
+  failurePolicy: Fail
+  clientConfig:
+    service:
+      name: sbr-operator-webhook-service
+      namespace: sbr-operator-system
+      port: 443
+      path: /validate-storage-based-remediation-medik8s-io-v1alpha1-storagebasedremediationconfig
+  rules:
+  - apiGroups:
+    - storage-based-remediation.medik8s.io
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - storagebasedremediationconfigs
+- name: vstoragebasedremediation.kb.io
+  admissionReviewVersions:
+  - v1
+  sideEffects: None
+  failurePolicy: Ignore
+  clientConfig:
+    service:
+      name: sbr-operator-webhook-service
+      namespace: sbr-operator-system
+      port: 443
+      path: /validate-storage-based-remediation-medik8s-io-v1alpha1-storagebasedremediation
+  rules:
+  - apiGroups:
+    - storage-based-remediation.medik8s.io
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - storagebasedremediations

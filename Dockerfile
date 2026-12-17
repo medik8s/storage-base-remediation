@@ -15,7 +15,7 @@ WORKDIR /workspace
 COPY go.mod go.sum Makefile ./
 
 # Copy the go source and .git directory for version info
-COPY cmd/main.go cmd/main.go
+COPY cmd/main.go cmd/boundary_setup.go cmd/webhook_setup.go cmd/
 COPY api/ api/
 COPY internal/ internal/
 COPY vendor/ vendor/
@@ -25,7 +25,7 @@ COPY .git/ .git/
 RUN go version
 
 RUN git config --global --add safe.directory /workspace
-RUN VERSION="${OPERATOR_VERSION}" ./hack/build.sh -o bin/manager ./cmd/main.go
+RUN VERSION="${OPERATOR_VERSION}" ./hack/build.sh -buildvcs=false -o bin/manager ./cmd
 
 # Use UBI minimal as base image to package the manager binary
 FROM registry.access.redhat.com/ubi9/ubi-minimal:latest

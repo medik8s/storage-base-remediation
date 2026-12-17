@@ -6,68 +6,19 @@ The SBR Operator includes a ValidatingAdmissionWebhook that performs validation 
 
 ### Node Selector Overlap Prevention
 
-The webhook prevents multiple StorageBasedRemediationConfigs from having overlapping node selectors, which could cause conflicts in slot assignment and SBD device management.
+Neither the config controller nor its webhook checks whether node selectors overlap.
+Administrators must check selectors before creating additional configs in any trusted namespace.
+This security fix does not add overlap checks.
 
-#### Why This Validation Is Important
-
-In SBD (STONITH Block Device) coordination, each node must be assigned a unique slot ID in the shared storage device. If multiple StorageBasedRemediationConfigs select the same nodes, this could lead to:
-
-- **Slot assignment conflicts**: Multiple StorageBasedRemediationConfigs trying to assign different slot IDs to the same node
-- **Split-brain scenarios**: Conflicting remediation decisions from different StorageBasedRemediationConfigs
-- **Data corruption**: Overlapping writes to SBD device slots
-
-#### Validation Logic
-
-The webhook considers two node selectors as overlapping if they could potentially select the same set of nodes:
-
-1. **Empty selectors**: If either selector is empty (matches all nodes), there's overlap
-2. **Identical selectors**: Selectors with the same key-value pairs overlap
-3. **Compatible selectors**: Selectors that don't contradict each other may overlap
-4. **Contradictory selectors**: Selectors with different values for the same key don't overlap
-
-#### Examples
-
-**✅ Non-overlapping (allowed):**
-
-```yaml
-# StorageBasedRemediationConfig 1
-nodeSelector:
-  node-role.kubernetes.io/worker: ""
-
-# StorageBasedRemediationConfig 2  
-nodeSelector:
-  node-role.kubernetes.io/control-plane: ""
-```
-
-**❌ Overlapping (rejected):**
-
-```yaml
-# StorageBasedRemediationConfig 1
-nodeSelector:
-  node-role.kubernetes.io/worker: ""
-
-# StorageBasedRemediationConfig 2
-nodeSelector:
-  node-role.kubernetes.io/worker: ""
-```
-
-**❌ Overlapping with empty selector (rejected):**
-
-```yaml
-# StorageBasedRemediationConfig 1
-nodeSelector: {}  # Empty = matches all nodes
-
-# StorageBasedRemediationConfig 2
-nodeSelector:
-  zone: "us-west-2a"
-```
+Overlapping configs can assign different storage slots to the same node.
+They can also issue conflicting remediation actions.
+Keep the selected node sets separate when you use multiple configs.
 
 ### Spec Validation
 
-The webhook also validates the StorageBasedRemediationConfig spec fields, ensuring:
-- Required fields are present (e.g., `watchdogPath`)
-- Field values are within valid ranges
-- Configuration consistency
+The CRD schema checks field types and configured ranges.
+The config webhook also checks the StorageClass name and block-mode storage requirements.
+It rejects changes to `sharedStorageVolumeMode`.
 
 ## Benefits of Admission-Time Validation
 
@@ -78,34 +29,49 @@ The webhook also validates the StorageBasedRemediationConfig spec fields, ensuri
 
 ## Error Messages
 
-When validation fails, you'll see descriptive error messages:
+The config webhook rejects `sharedStorageClass: INVALID_CLASS` with this spec validation error:
 
-```bash
-$ kubectl apply -f overlapping-storagebasedremediationconfig.yaml
-error validating data: ValidationError(StorageBasedRemediationConfig): 
-node selector validation failed: StorageBasedRemediationConfig node selector overlaps with existing StorageBasedRemediationConfig 'existing-config' in namespace 'sbr-operator-system'. 
-Each node can only be managed by one StorageBasedRemediationConfig to prevent slot assignment conflicts. 
-Current selector: map[node-role.kubernetes.io/worker:], Conflicting selector: map[node-role.kubernetes.io/worker:]
+```text
+StorageBasedRemediationConfig spec validation failed: shared storage PVC validation failed: shared storage class name must contain only lowercase letters, numbers, hyphens, and dots
 ```
 
 ## Configuration
 
-The webhook is automatically deployed with the operator. The webhook configuration includes:
+The default deployment does not install webhooks.
+The OLM bundle declares only remediation admission through CSV `spec.webhookdefinitions`.
+OLM creates its Service, admission configuration, and certificates.
+The `Ignore` policy admits requests when the webhook cannot respond.
+The config webhook stays disabled in production.
+Use `make deploy-webhook` for the separate test overlay.
+The controller Gates enforce trusted namespaces with or without admission.
+See [deployment modes and certificate recovery](../README.md#deployment-modes-for-boundary-tests).
+The config webhook includes these settings:
 
 - **Path**: `/validate-storage-based-remediation-medik8s-io-v1alpha1-storagebasedremediationconfig`
 - **Operations**: CREATE, UPDATE
 - **Failure Policy**: Fail (rejects on webhook failures)
 - **Side Effects**: None
 
+The remediation webhook checks the same trusted namespaces.
+Its path is `/validate-storage-based-remediation-medik8s-io-v1alpha1-storagebasedremediation`.
+It uses `Ignore` for its failure policy.
+Both validators permit updates to terminating old foreign objects for namespace validation.
+Config spec and mode checks still apply to those updates.
+
 ## Certificates
 
-The webhook requires TLS certificates for secure communication with the Kubernetes API server. These can be managed through:
+Production OLM installations use OLM-managed self-signed certificates.
+OLM injects the CA bundle and mounts the certificate files at `/tmp/k8s-webhook-server/serving-certs`.
+It rotates the certificates every two years and automatically redeploys the operator.
+The operator adds no certificate-management code for this installation.
+The controller Gates enforce trusted namespaces regardless of webhook health.
 
-1. **Self-signed certificates** (development/testing)
-2. **cert-manager** (recommended for production)
-3. **Manual certificate management**
+The live installation must confirm the actual mounted certificate filename.
+The OLM documentation names `tls.cert`, while kubebuilder expects `tls.crt`.
+The expected key filename is `tls.key`.
 
-See the [cert-manager documentation](https://cert-manager.io/) for production certificate management.
+The development overlay retains its script-managed certificates.
+See the [README certificate procedure](../README.md#webhook-certificates-and-repeated-deployment) for repeated deployment and certificate recovery.
 
 ## Troubleshooting
 
@@ -134,7 +100,7 @@ See the [cert-manager documentation](https://cert-manager.io/) for production ce
 1. Verify webhook service exists:
 
    ```bash
-   kubectl get service -n sbr-operator-system webhook-service
+    kubectl get service -n sbr-operator-system sbr-operator-webhook-service
    ```
 
 2. Check certificate secret:
@@ -143,15 +109,10 @@ See the [cert-manager documentation](https://cert-manager.io/) for production ce
    kubectl get secret -n sbr-operator-system webhook-server-certs
    ```
 
-### Bypassing Validation (Emergency)
+### Certificate recovery
 
-If the webhook is preventing legitimate operations, you can temporarily disable it:
-
-```bash
-kubectl delete validatingwebhookconfiguration vstoragebasedremediationconfig.kb.io
-```
-
-**⚠️ Warning**: This disables validation entirely. Re-enable as soon as possible.
+Follow the [certificate recovery procedures](../README.md#webhook-certificates-and-repeated-deployment).
+Do not delete the active Fail-policy webhook to recover certificates.
 
 ## Implementation Details
 

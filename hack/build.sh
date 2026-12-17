@@ -1,7 +1,7 @@
 #!/bin/bash -ex
 
 # Usage: ./hack/build.sh -o <binary> <package>
-#   e.g. ./hack/build.sh -o bin/manager ./cmd/main.go
+#   e.g. ./hack/build.sh -o bin/manager ./cmd
 #   e.g. ./hack/build.sh -o bin/sbr-agent ./cmd/sbr-agent
 
 VERSION=${VERSION:-$(sed -n 's/^DEFAULT_VERSION := //p' Makefile)}
