@@ -20,6 +20,9 @@ import (
 	"testing"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	medik8sv1alpha1 "github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
 	"github.com/medik8s/storage-based-remediation/v5/internal/sbdprotocol"
 )
 
@@ -74,6 +77,14 @@ func TestSBRAgent_FailureTracking(t *testing.T) {
 func TestSBRAgent_SelfFenceThreshold(t *testing.T) {
 	agent, _, _, cleanup := createTestSBRAgent(t, 8081)
 	defer cleanup()
+	if err := medik8sv1alpha1.AddToScheme(agent.k8sClient.Scheme()); err != nil {
+		t.Fatal(err)
+	}
+	if err := agent.k8sClient.Create(t.Context(), &medik8sv1alpha1.StorageBasedRemediation{
+		ObjectMeta: metav1.ObjectMeta{Name: agent.nodeName, Namespace: "default"},
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	// Test that self-fence is not triggered initially
 	shouldFence, reason := agent.shouldTriggerSelfFence()

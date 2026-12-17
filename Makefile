@@ -109,7 +109,7 @@ generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and
 
 .PHONY: fmt
 fmt: goimports ## Run go goimports against code - goimports = go fmt + fixing imports.
-	$(GOIMPORTS) -w ./api ./cmd ./internal ./test ./tools/setup-shared-storage ./tools/validate-sbr-consistency ./tools/watchdog-demo
+	$(GOIMPORTS) -w ./api ./cmd ./config ./internal ./test ./tools/setup-shared-storage ./tools/validate-sbr-consistency ./tools/watchdog-demo
 
 .PHONY: vet
 vet: ## Run go vet against code.
@@ -130,6 +130,10 @@ go-verify: go-tidy go-vendor # Run go mod verify - verify dependencies have expe
 .PHONY: test-imports
 test-imports: sort-imports ## Check for sorted imports
 	$(SORT_IMPORTS) .
+
+.PHONY: test-webhook-manifests
+test-webhook-manifests: kustomize ## Check webhook deployment modes and the generated bundle.
+	KUSTOMIZE="$(KUSTOMIZE)" bash hack/verify-webhook-manifests.sh
 
 .PHONY: fix-imports
 fix-imports: sort-imports ## Sort imports
@@ -287,7 +291,7 @@ create-ns: ## Create namespace
 
 .PHONY: build
 build: manifests generate fmt vet ## Build manager binary.
-	./hack/build.sh -o bin/manager ./cmd/main.go
+	./hack/build.sh -o bin/manager ./cmd
 
 .PHONY: manager
 manager: build ## Alias for building the manager binary
@@ -351,19 +355,19 @@ build-tools: setup-odf-storage setup-shared-storage validate-sbr-consistency
 
 .PHONY: run
 run: manifests generate fmt vet webhook-certs ## Run a controller from your host.
-	go run ./cmd/main.go
+	go run ./cmd
 
 .PHONY: run-dev
 run-dev: manifests generate fmt vet webhook-certs-staging ## Run a controller from your host with staging certificates.
 	@echo "Starting controller with Let's Encrypt staging certificates..."
 	@echo "Set LETSENCRYPT_EMAIL environment variable for your email"
-	go run ./cmd/main.go --leader-elect=false
+	go run ./cmd --leader-elect=false
 
 .PHONY: run-prod
 run-prod: manifests generate fmt vet webhook-certs-letsencrypt ## Run a controller from your host with production certificates.
 	@echo "Starting controller with Let's Encrypt production certificates..."
 	@echo "Set LETSENCRYPT_EMAIL environment variable for your email"
-	go run ./cmd/main.go
+	go run ./cmd
 
 .PHONY: webhook-certs
 webhook-certs: ## Generate certificates for webhook development (uses Let's Encrypt by default).
@@ -581,6 +585,13 @@ deploy: manifests kustomize envsubst ## Deploy controller to the K8s cluster spe
 	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
 	$(KUSTOMIZE) build config/default | $(ENVSUBST) | $(KUBECTL) apply -f -
 
+.PHONY: deploy-webhook
+deploy-webhook: manifests kustomize envsubst yq ## Deploy the separate webhook-enabled test installation.
+	@test -n "$(AGENT_IMG)" && ! [[ '$(AGENT_IMG)' == *'$${'* ]] || { echo "AGENT_IMG must resolve to an image" >&2; exit 1; }
+	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
+	KUBECTL="$(KUBECTL)" KUSTOMIZE="$(KUSTOMIZE)" ENVSUBST="$(ENVSUBST)" YQ="$(YQ)" \
+		bash scripts/deploy-webhook.sh
+
 .PHONY: undeploy
 undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
 	$(KUSTOMIZE) build config/default | $(KUBECTL) delete --ignore-not-found=$(ignore-not-found) -f -
@@ -737,6 +748,8 @@ CSV ?= ./bundle/manifests/$(OPERATOR_NAME).clusterserviceversion.yaml
 bundle: manifests operator-sdk kustomize yq ## Generate OLM bundle manifests and metadata, then validate
 	cd config/manager && $(KUSTOMIZE) edit set image controller=$(IMG)
 	$(KUSTOMIZE) build config/manifests | envsubst '$$AGENT_IMG' | $(OPERATOR_SDK) generate bundle -q --manifests --metadata --overwrite --version $(VERSION) $(BUNDLE_METADATA_OPTS)
+	# OLM creates the Service, so the SDK cannot infer the deployment and ports from a Service input.
+	$(YQ) -i '.spec.install.spec.deployments[0].name as $$deployment | .spec.webhookdefinitions[] |= (.deploymentName = $$deployment | .containerPort = 443 | .targetPort = 9443)' $(CSV)
 	$(MAKE) bundle-validate
 
 .PHONY: bundle-validate

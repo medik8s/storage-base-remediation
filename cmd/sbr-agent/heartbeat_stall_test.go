@@ -40,11 +40,12 @@ func heartbeatStallAgent(t *testing.T, remediation bool) *SBRAgent {
 	var objects []client.Object
 	if remediation {
 		objects = append(objects, &medik8sv1alpha1.StorageBasedRemediation{
-			ObjectMeta: metav1.ObjectMeta{Name: "worker-3", Namespace: "test-ns"},
+			ObjectMeta: metav1.ObjectMeta{Name: "worker-3", Namespace: "default"},
 		})
 	}
 	return &SBRAgent{
-		ctx: context.Background(), nodeName: "worker-3", controllerNamespace: "test-ns",
+		trust: testBoundaryTrust(),
+		ctx:   context.Background(), nodeName: "worker-3", controllerNamespace: "test-ns",
 		k8sClient: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build(),
 		recorder:  record.NewFakeRecorder(10), recorderObject: &corev1.Node{},
 		heartbeatInterval: time.Second, lastHeartbeatTime: time.Now().Add(-time.Minute),

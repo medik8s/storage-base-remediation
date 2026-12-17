@@ -47,6 +47,7 @@ import (
 
 	medik8sv1alpha1 "github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
 	"github.com/medik8s/storage-based-remediation/v5/internal/controller"
+	"github.com/medik8s/storage-based-remediation/v5/internal/utils"
 	"github.com/medik8s/storage-based-remediation/v5/internal/version"
 	// +kubebuilder:scaffold:imports
 )
@@ -76,7 +77,7 @@ func main() {
 	var probeAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
-	var enableWebhooks bool
+	var enableRemediationWebhook, enableConfigWebhook bool
 	var tlsOpts []func(*tls.Config)
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
@@ -99,8 +100,10 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
-	flag.BoolVar(&enableWebhooks, "enable-webhooks", true,
-		"If set, admission webhooks will be enabled for StorageBasedRemediationConfig validation")
+	flag.BoolVar(&enableRemediationWebhook, "enable-remediation-webhook", false,
+		"Enable admission validation for SBR remediation requests")
+	flag.BoolVar(&enableConfigWebhook, "enable-config-webhook", false,
+		"Enable admission validation for SBR config requests")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -108,6 +111,12 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	trust, err := utils.NewBoundaryTrustFromEnv()
+	if err != nil {
+		setupLog.Error(err, "unable to resolve deployment identity")
+		os.Exit(1)
+	}
 
 	// Log build information at startup
 	setupLog.Info("SBR Operator starting", "buildInfo", version.GetFormattedBuildInfo())
@@ -196,6 +205,7 @@ func main() {
 	webhookTLSOpts := tlsOpts
 	var webhookServer webhook.Server
 
+	enableWebhooks := enableRemediationWebhook || enableConfigWebhook
 	if enableWebhooks {
 		if len(webhookCertPath) > 0 {
 			setupLog.Info(
@@ -297,6 +307,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	configGate, err := setupBoundary(mgr, trust)
+	if err != nil {
+		setupLog.Error(err, "unable to construct config boundary")
+		os.Exit(1)
+	}
+
 	// Create controllers with EventRecorder
 	// Note: SBR fencing is now handled by agents directly via integrated SBRRemediationReconciler
 
@@ -308,6 +324,7 @@ func main() {
 	}
 
 	if err := (&controller.StorageBasedRemediationConfigReconciler{
+		Gate:     configGate,
 		Client:   mgr.GetClient(),
 		Scheme:   mgr.GetScheme(),
 		Recorder: mgr.GetEventRecorderFor("sbr-config-controller"),
@@ -318,17 +335,12 @@ func main() {
 
 	// Note: SBRRemediationReconciler is now run as part of the SBR agent, not the main operator
 
-	// Set up admission webhooks (only if enabled)
-	if enableWebhooks {
-		sbrConfigValidator := &medik8sv1alpha1.StorageBasedRemediationConfigValidator{}
-		if err := sbrConfigValidator.SetupWithManager(mgr); err != nil {
-			setupLog.Error(err, "unable to create webhook", "webhook", "StorageBasedRemediationConfig")
-			os.Exit(1)
-		}
-		setupLog.Info("Admission webhooks enabled for StorageBasedRemediationConfig validation")
-	} else {
-		setupLog.Info("Admission webhooks disabled - validation will be skipped")
+	if err := setupWebhooks(mgr, trust, enableRemediationWebhook, enableConfigWebhook); err != nil {
+		setupLog.Error(err, "unable to create admission webhooks")
+		os.Exit(1)
 	}
+	setupLog.Info("Admission webhook registration",
+		"remediation", enableRemediationWebhook, "config", enableConfigWebhook)
 
 	// Set up the TLS security profile watcher controller.
 	// This will trigger a graceful shutdown when the TLS profile changes
@@ -375,6 +387,7 @@ func main() {
 	}
 
 	setupLog.Info("starting manager")
+	runBoundaryPreflight(mgrCtx, mgr, trust)
 	if err := mgr.Start(mgrCtx); err != nil {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)

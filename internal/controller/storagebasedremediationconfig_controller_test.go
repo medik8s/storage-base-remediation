@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/medik8s/common/pkg/boundary"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -54,6 +55,11 @@ const (
 	testOperatorImage         = "test-sbr-operator:latest"
 	testAgentImage            = "test-sbr-agent:latest"
 )
+
+func configTestGate() *boundary.Gate {
+	gate, _ := testBoundaryGate(GinkgoT(), k8sClient, "StorageBasedRemediationConfig", StorageBasedRemediationConfigFinalizerName)
+	return gate
+}
 
 func checkForDefaultReconcile(counter int, result reconcile.Result, err error) {
 	Expect(err).NotTo(HaveOccurred())
@@ -179,6 +185,7 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 
 			By("initializing controller reconciler")
 			controllerReconciler = &StorageBasedRemediationConfigReconciler{
+				Gate:   configTestGate(),
 				Client: k8sClient,
 				Scheme: k8sClient.Scheme(),
 			}
@@ -520,6 +527,7 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 
 			By("initializing controller reconciler")
 			controllerReconciler = &StorageBasedRemediationConfigReconciler{
+				Gate:   configTestGate(),
 				Client: k8sClient,
 				Scheme: k8sClient.Scheme(),
 			}
@@ -1055,6 +1063,7 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 
 			mockRecorder = mocks.NewMockEventRecorder()
 			controllerReconciler = &StorageBasedRemediationConfigReconciler{
+				Gate:     configTestGate(),
 				Client:   k8sClient,
 				Scheme:   k8sClient.Scheme(),
 				Recorder: mockRecorder,
@@ -1455,6 +1464,7 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 
 		It("should create a controller reconciler successfully", func() {
 			reconciler := &StorageBasedRemediationConfigReconciler{
+				Gate:   configTestGate(),
 				Client: k8sClient,
 				Scheme: k8sClient.Scheme(),
 			}
@@ -1488,6 +1498,7 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 			// Create reconciler with mock event recorder
 			mockEventRecorder = mocks.NewMockEventRecorder()
 			validationReconciler = &StorageBasedRemediationConfigReconciler{
+				Gate:     configTestGate(),
 				Client:   k8sClient,
 				Scheme:   k8sClient.Scheme(),
 				Recorder: mockEventRecorder,
@@ -1696,6 +1707,7 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 			})).To(Succeed())
 
 			pvPatchReconciler = &StorageBasedRemediationConfigReconciler{
+				Gate:   configTestGate(),
 				Client: k8sClient,
 				Scheme: k8sClient.Scheme(),
 			}
@@ -1805,6 +1817,7 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 			Expect(k8sClient.Create(ctx, testNamespace)).To(Succeed())
 
 			blockReconciler = &StorageBasedRemediationConfigReconciler{
+				Gate:   configTestGate(),
 				Client: k8sClient,
 				Scheme: k8sClient.Scheme(),
 			}

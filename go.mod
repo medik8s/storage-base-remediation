@@ -4,6 +4,8 @@ go 1.26.0
 
 toolchain go1.26.5
 
+replace github.com/medik8s/common => github.com/mpryc/common v1.17.1-0.20261217183452-78722375e01e
+
 require (
 	github.com/aws/aws-sdk-go v1.55.8
 	github.com/aws/aws-sdk-go-v2 v1.39.6

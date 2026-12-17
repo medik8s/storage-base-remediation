@@ -60,6 +60,11 @@ This document describes failure scenarios, how they are detected, what the syste
 
 ### 1.5 Self-fence aborted — no remediation CR
 
+The agent searches the live API across all namespaces.
+It accepts matching requests only in trusted namespaces.
+One five-second timeout covers every result page.
+Only a complete successful search can report that no trusted request exists.
+
 - **Trigger:** A failure threshold or the heartbeat progress deadline is met, but `remediationExistsForThisNode()` returns `(false, nil)`.
 - **Response:** Self-fence suppressed. Event: `SelfFenceAbortedNoRemediation`.
 - **Outcome:** No immediate reboot; NHC may still create the CR later.

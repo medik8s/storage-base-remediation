@@ -41,7 +41,8 @@ storage-based-remediation/
 
 - Registers `StorageBasedRemediationConfigReconciler` only.
 - Sets up controller-runtime manager, metrics, health probes, leader election (`LeaderElectionID: sbr-operator-leader-election`).
-- Registers `StorageBasedRemediationConfigValidator` webhook when `--enable-webhooks=true`.
+- Registers remediation admission when `--enable-remediation-webhook=true`.
+- Registers config admission when `--enable-config-webhook=true`.
 - **Does not** run `SBRRemediationReconciler`.
 
 ### `cmd/sbr-agent/preflight.go` — Startup device checks

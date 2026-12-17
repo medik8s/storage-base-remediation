@@ -926,6 +926,7 @@ var _ = Describe("StorageBasedRemediation Controller", func() {
 			}
 
 			By("Setting up with manager")
+			reconciler.Gate, _ = testBoundaryGate(GinkgoT(), mgr.GetClient(), "StorageBasedRemediation", SBRRemediationFinalizer)
 			err = reconciler.SetupWithManager(mgr, time.Now().Format("20060102150405"))
 			Expect(err).NotTo(HaveOccurred())
 		})

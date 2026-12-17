@@ -34,6 +34,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/zapr"
+	"github.com/medik8s/common/pkg/boundary"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
@@ -41,7 +42,6 @@ import (
 
 	// Kubernetes imports for StorageBasedRemediation CR watching
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
@@ -60,6 +60,7 @@ import (
 	"github.com/medik8s/storage-based-remediation/v5/internal/mocks"
 	"github.com/medik8s/storage-based-remediation/v5/internal/retry"
 	"github.com/medik8s/storage-based-remediation/v5/internal/sbdprotocol"
+	"github.com/medik8s/storage-based-remediation/v5/internal/utils"
 	"github.com/medik8s/storage-based-remediation/v5/internal/version"
 	"github.com/medik8s/storage-based-remediation/v5/internal/watchdog"
 )
@@ -475,6 +476,7 @@ func generateFenceDevicePath(heartbeatDevicePath string) string {
 
 // SBRAgent represents the main SBR agent with self-fencing capabilities
 type SBRAgent struct {
+	trust               *boundary.Trust
 	recorderObject      runtime.Object
 	recorder            record.EventRecorder
 	watchdog            mocks.WatchdogInterface
@@ -603,7 +605,11 @@ func NewSBRAgentWithWatchdog(
 	restConfig *rest.Config,
 	controllerNamespace string,
 	detectOnlyMode bool,
+	trust *boundary.Trust,
 ) (*SBRAgent, error) {
+	if trust == nil {
+		return nil, fmt.Errorf("agent requires boundary trust")
+	}
 	// Input validation
 	if wd == nil {
 		return nil, fmt.Errorf("watchdog interface cannot be nil")
@@ -664,6 +670,7 @@ func NewSBRAgentWithWatchdog(
 	}
 
 	sbrAgent := &SBRAgent{
+		trust:               trust,
 		watchdog:            wd,
 		heartbeatDevicePath: heartbeatDevicePath,
 		fenceDevicePath:     fenceDevicePath,
@@ -1146,23 +1153,33 @@ func (s *SBRAgent) heartbeatStalled() bool {
 	return time.Since(s.lastHeartbeatTime) >= time.Duration(MaxConsecutiveFailures)*s.heartbeatInterval
 }
 
-// remediationExistsForThisNode checks if a StorageBasedRemediation CR exists for this node.
-// Uses a short timeout to avoid blocking the watchdog loop. Returns (true, nil) if the CR
-// exists, (false, nil) if it does not (IsNotFound), and (false, err) on API errors or timeout.
-// Used when SBR is unhealthy: if we have API access and no CR exists, we pet the watchdog
-// and let NHC decide (e.g. too many nodes down); only skip petting when CR exists or no API access.
+// One timeout bounds the live cluster-wide search. Only a complete successful search
+// can establish that no trusted request exists.
 func (s *SBRAgent) remediationExistsForThisNode() (bool, error) {
+	if s.trust == nil {
+		return false, fmt.Errorf("remediation search requires boundary trust")
+	}
 	checkCtx, cancel := context.WithTimeout(s.ctx, RemediationCheckTimeout)
 	defer cancel()
-	remediation := &v1alpha1.StorageBasedRemediation{}
-	err := s.k8sClient.Get(checkCtx, client.ObjectKey{Namespace: s.controllerNamespace, Name: s.nodeName}, remediation)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
+	continueToken := ""
+	for {
+		list := &v1alpha1.StorageBasedRemediationList{}
+		if err := s.k8sClient.List(checkCtx, list, client.Limit(500), client.Continue(continueToken)); err != nil {
+			return false, err
+		}
+		if err := checkCtx.Err(); err != nil {
+			return false, err
+		}
+		for _, remediation := range list.Items {
+			if remediation.Name == s.nodeName && s.trust.IsTrusted(remediation.Namespace) {
+				return true, nil
+			}
+		}
+		continueToken = list.Continue
+		if continueToken == "" {
 			return false, nil
 		}
-		return false, err
 	}
-	return true, nil
 }
 
 func (s *SBRAgent) getNextHeartbeatSequence() uint64 {
@@ -2564,7 +2581,7 @@ func (s *SBRAgent) initializeControllerManager() error {
 	options := ctrl.Options{
 		Scheme: s.getScheme(),
 	}
-	// Note: Namespace filtering is handled by the reconciler's RBAC and client configuration
+	// CR watches remain cluster-wide so the Gate can report and release foreign objects.
 
 	// Create controller-runtime manager
 	mgr, err := ctrl.NewManager(config, options)
@@ -2573,6 +2590,7 @@ func (s *SBRAgent) initializeControllerManager() error {
 	}
 
 	s.controllerManager = mgr
+	runBoundaryPreflight(s.ctx, mgr, s.trust)
 
 	// Add StorageBasedRemediation controller to the manager
 	if err := s.addSBRRemediationController(); err != nil {
@@ -2597,8 +2615,13 @@ func (s *SBRAgent) getScheme() *runtime.Scheme {
 
 // addSBRRemediationController adds the StorageBasedRemediation controller to the controller manager
 func (s *SBRAgent) addSBRRemediationController() error {
+	gate, err := setupBoundary(s.controllerManager, s.trust)
+	if err != nil {
+		return err
+	}
 	// Create StorageBasedRemediation reconciler
 	reconciler := &controller.SBRRemediationReconciler{
+		Gate:     gate,
 		Client:   s.controllerManager.GetClient(),
 		Scheme:   s.controllerManager.GetScheme(),
 		Recorder: s.controllerManager.GetEventRecorderFor("sbr-agent-remediation"),
@@ -2748,6 +2771,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	trust, err := utils.NewBoundaryTrustFromEnv()
+	if err != nil {
+		logger.Error(err, "Failed to resolve deployment identity")
+		os.Exit(1)
+	}
+
 	// Handle --init mode: initialize devices and exit immediately.
 	// Auto-detects filesystem mode (directory) vs block mode (file/device).
 	// This runs before any Kubernetes client setup, watchdog, or agent logic.
@@ -2839,7 +2868,7 @@ func main() {
 	}
 	// Stale age for SBRStorageUnhealthy=True: (MaxConsecutiveFailures+1)*heartbeatInterval + RemediationCheckTimeout
 	// so we wait for the unhealthy node to have had time to self-fence plus one heartbeat buffer, plus time for
-	// the remediation CR check (Get with RemediationCheckTimeout) before setting condition to Unknown.
+	// the remediation CR search (List with RemediationCheckTimeout) before setting condition to Unknown.
 	sbrUnhealthyConditionStaleAge = time.Duration(MaxConsecutiveFailures+1)*heartbeatInterval + RemediationCheckTimeout
 
 	// Validate required parameters
@@ -2946,6 +2975,7 @@ func main() {
 		nil,
 		os.Getenv("POD_NAMESPACE"),
 		*detectOnlyMode,
+		trust,
 	)
 	if err != nil {
 		logger.Error(err, "Failed to create SBR agent",

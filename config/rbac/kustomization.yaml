@@ -37,17 +37,8 @@ resources:
 - metrics_auth_role_binding.yaml
 - metrics_reader_role.yaml
 
-# For each CRD, "Admin", "Editor" and "Viewer" roles are scaffolded by
-# default, aiding admins in cluster management. Those roles are
-# not used by the sbr-operator itself. You can comment the following lines
-# if you do not want those helpers be installed with your Project.
-- storagebasedremediationtemplate_admin_role.yaml
-- storagebasedremediationtemplate_editor_role.yaml
+# Viewer roles permit read-only access to the custom resources.
 - storagebasedremediationtemplate_viewer_role.yaml
-- storagebasedremediation_admin_role.yaml
-- storagebasedremediation_editor_role.yaml
 - storagebasedremediation_viewer_role.yaml
-- storagebasedremediationconfig_admin_role.yaml
-- storagebasedremediationconfig_editor_role.yaml
 - storagebasedremediationconfig_viewer_role.yaml
 

@@ -36,7 +36,8 @@ var (
 	ctx       context.Context
 
 	// Test configuration from command line flags
-	testFlags *utils.TestFlags
+	testFlags         *utils.TestFlags
+	operatorNamespace *utils.TestNamespace
 )
 
 // TestE2E runs the e2e test suite for the project. These tests execute in an isolated,
@@ -74,6 +75,7 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred(), "Failed to setup test clients")
 
 	testClients = testNamespace.Clients
+	operatorNamespace = testNamespace.OperatorNamespace()
 
 	// Update global clients for backward compatibility
 	k8sClient = testClients.Client
@@ -126,7 +128,7 @@ var _ = AfterEach(func() {
 
 	// Collect agent logs after cleanup and readiness verification
 	debugCollector := newDebugCollector(testClients, testNamespace.ArtifactsDir)
-	debugCollector.collectAgentLogs(testNamespace.Name)
+	debugCollector.collectAgentLogs(operatorNamespace.Name)
 })
 
 func createReportAndCleanUp() {
