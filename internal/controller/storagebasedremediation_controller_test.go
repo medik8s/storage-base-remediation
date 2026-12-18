@@ -61,6 +61,7 @@ var _ = Describe("StorageBasedRemediation Controller", func() {
 			}
 
 			reconciler = &SBRRemediationReconciler{
+				trust:    testNamespaceTrust("default"),
 				Client:   k8sClient,
 				Scheme:   k8sClient.Scheme(),
 				Recorder: nil, // Event recorder not needed for basic tests
@@ -446,6 +447,7 @@ var _ = Describe("StorageBasedRemediation Controller", func() {
 
 		JustBeforeEach(func() {
 			reconciler = &SBRRemediationReconciler{Client: clientBuilder.Build()}
+			reconciler.trust = testNamespaceTrust("default")
 		})
 
 		Context("when Succeeded is already False", func() {
@@ -814,6 +816,7 @@ var _ = Describe("StorageBasedRemediation Controller", func() {
 			}
 
 			By("Setting up with manager")
+			GinkgoT().Setenv("DEPLOYMENT_NAMESPACE", "default")
 			err = reconciler.SetupWithManager(mgr, time.Now().Format("20060102150405"))
 			Expect(err).NotTo(HaveOccurred())
 		})

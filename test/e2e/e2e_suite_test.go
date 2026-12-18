@@ -70,7 +70,7 @@ var _ = BeforeSuite(func() {
 	}
 
 	var err error
-	testNamespace, err = suiteSetup("sbr-test-e2e")
+	testNamespace, err = suiteSetup("openshift-workload-availability-test-e2e")
 	Expect(err).NotTo(HaveOccurred(), "Failed to setup test clients")
 
 	testClients = testNamespace.Clients
