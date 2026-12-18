@@ -331,7 +331,7 @@ spec:
                 - --metrics-bind-address=:8443
                 - --leader-elect
                 - --health-probe-bind-address=:8081
-                - --enable-webhooks=false
+                - --enable-webhooks=true
                 command:
                 - /manager
                 env:
@@ -339,6 +339,10 @@ spec:
                   valueFrom:
                     fieldRef:
                       fieldPath: metadata.name
+                - name: DEPLOYMENT_NAMESPACE
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.namespace
                 - name: POD_NAMESPACE
                   valueFrom:
                     fieldRef:
@@ -454,3 +458,44 @@ spec:
     name: agent
   version: 5.8.1
   replaces: storage-based-remediation.v5.8.0
+  webhookdefinitions:
+  - admissionReviewVersions:
+    - v1
+    containerPort: 443
+    deploymentName: sbr-operator-controller-manager
+    failurePolicy: Fail
+    generateName: vstoragebasedremediation.kb.io
+    rules:
+    - apiGroups:
+      - storage-based-remediation.medik8s.io
+      apiVersions:
+      - v1alpha1
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - storagebasedremediations
+    sideEffects: None
+    targetPort: 9443
+    type: ValidatingAdmissionWebhook
+    webhookPath: /validate-storage-based-remediation-medik8s-io-v1alpha1-storagebasedremediation
+  - admissionReviewVersions:
+    - v1
+    containerPort: 443
+    deploymentName: sbr-operator-controller-manager
+    failurePolicy: Fail
+    generateName: vstoragebasedremediationconfig.kb.io
+    rules:
+    - apiGroups:
+      - storage-based-remediation.medik8s.io
+      apiVersions:
+      - v1alpha1
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - storagebasedremediationconfigs
+    sideEffects: None
+    targetPort: 9443
+    type: ValidatingAdmissionWebhook
+    webhookPath: /validate-storage-based-remediation-medik8s-io-v1alpha1-storagebasedremediationconfig

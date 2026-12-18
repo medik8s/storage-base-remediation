@@ -98,6 +98,9 @@ func isMutuallyExclusiveRole(key string) bool {
 }
 
 func TestStorageBasedRemediationConfigValidator_ValidateUpdate_VolumeModeImmutability(t *testing.T) {
+	const namespace = "sbr-system"
+	t.Setenv("DEPLOYMENT_NAMESPACE", namespace)
+
 	filesystem := SharedStorageVolumeModeFilesystem
 	block := SharedStorageVolumeModeBlock
 	validator := &StorageBasedRemediationConfigValidator{}
@@ -178,6 +181,8 @@ func TestStorageBasedRemediationConfigValidator_ValidateUpdate_VolumeModeImmutab
 					SharedStorageClass:      "test-sc",
 				},
 			}
+			oldObj.Namespace = namespace
+			newObj.Namespace = namespace
 			_, err := validator.ValidateUpdate(t.Context(), oldObj, newObj)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("ValidateUpdate() error = %v, wantErr %v", err, tt.wantErr)

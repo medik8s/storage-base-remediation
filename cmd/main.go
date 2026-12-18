@@ -325,7 +325,11 @@ func main() {
 			setupLog.Error(err, "unable to create webhook", "webhook", "StorageBasedRemediationConfig")
 			os.Exit(1)
 		}
-		setupLog.Info("Admission webhooks enabled for StorageBasedRemediationConfig validation")
+		if err := medik8sv1alpha1.SetupStorageBasedRemediationWebhookWithManager(mgr); err != nil {
+			setupLog.Error(err, "unable to create webhook", "webhook", "StorageBasedRemediation")
+			os.Exit(1)
+		}
+		setupLog.Info("Admission webhooks enabled for StorageBasedRemediationConfig and StorageBasedRemediation validation")
 	} else {
 		setupLog.Info("Admission webhooks disabled - validation will be skipped")
 	}
