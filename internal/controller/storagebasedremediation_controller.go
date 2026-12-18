@@ -260,6 +260,7 @@ func (r *SBRRemediationReconciler) initializeRetryConfigs(logger logr.Logger) {
 // 4. Updates status based on fencing results
 func (r *SBRRemediationReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	if req.Namespace == "" || !r.trust.IsTrusted(req.Namespace) {
+		logf.FromContext(ctx).Info("Ignoring StorageBasedRemediation in untrusted namespace", "namespace", req.Namespace, "name", req.Name)
 		return ctrl.Result{}, nil
 	}
 

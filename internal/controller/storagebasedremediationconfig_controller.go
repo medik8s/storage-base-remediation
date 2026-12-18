@@ -752,6 +752,7 @@ func (r *StorageBasedRemediationConfigReconciler) buildFSInitJob(
 // - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.21.0/pkg/reconcile
 func (r *StorageBasedRemediationConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	if req.Namespace == "" || !r.trust.IsTrusted(req.Namespace) {
+		log.FromContext(ctx).Info("Ignoring StorageBasedRemediationConfig in untrusted namespace", "namespace", req.Namespace, "name", req.Name)
 		return ctrl.Result{}, nil
 	}
 
