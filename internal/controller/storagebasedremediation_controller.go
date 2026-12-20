@@ -19,9 +19,11 @@ package controller
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/medik8s/common/pkg/boundary"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -98,6 +100,7 @@ type SBRRemediationReconciler struct {
 	client.Client
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
+	trust    *boundary.Trust
 
 	// Retry configurations for API operations
 	statusRetryConfig retry.Config
@@ -256,6 +259,11 @@ func (r *SBRRemediationReconciler) initializeRetryConfigs(logger logr.Logger) {
 // 3. Writes fence message to SBR device
 // 4. Updates status based on fencing results
 func (r *SBRRemediationReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if req.Namespace == "" || !r.trust.IsTrusted(req.Namespace) {
+		logf.FromContext(ctx).Info("Ignoring StorageBasedRemediation in untrusted namespace", "namespace", req.Namespace, "name", req.Name)
+		return ctrl.Result{}, nil
+	}
+
 	logger := logf.FromContext(ctx).WithName("sbrremediation-controller").WithValues(
 		"request", req.NamespacedName,
 		"controller", "StorageBasedRemediation",
@@ -820,6 +828,12 @@ func removeTaint(taints *[]corev1.Taint, target corev1.Taint) bool {
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *SBRRemediationReconciler) SetupWithManager(mgr ctrl.Manager, suffix string) error {
+	trust, err := boundary.NewTrust(os.Getenv(boundary.DefaultOperatorNamespaceEnv))
+	if err != nil {
+		return err
+	}
+	r.trust = trust
+
 	logger := mgr.GetLogger().WithName("setup").WithValues("controller", "StorageBasedRemediation")
 
 	logger.Info("Setting up StorageBasedRemediation controller with fencing capabilities")
@@ -828,7 +842,7 @@ func (r *SBRRemediationReconciler) SetupWithManager(mgr ctrl.Manager, suffix str
 	if suffix != "" {
 		controllerName = fmt.Sprintf("%s-%s", controllerName, suffix)
 	}
-	err := ctrl.NewControllerManagedBy(mgr).
+	err = ctrl.NewControllerManagedBy(mgr).
 		For(&medik8sv1alpha1.StorageBasedRemediation{}).
 		Named(controllerName).
 		Complete(r)

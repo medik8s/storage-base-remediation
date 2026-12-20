@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/medik8s/common/pkg/boundary"
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -137,6 +138,7 @@ type StorageBasedRemediationConfigReconciler struct {
 	client.Client
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
+	trust    *boundary.Trust
 
 	// Retry configuration for Kubernetes API operations
 	retryConfig retry.Config
@@ -749,6 +751,11 @@ func (r *StorageBasedRemediationConfigReconciler) buildFSInitJob(
 // For more details, check Reconcile and its Result here:
 // - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.21.0/pkg/reconcile
 func (r *StorageBasedRemediationConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if req.Namespace == "" || !r.trust.IsTrusted(req.Namespace) {
+		log.FromContext(ctx).Info("Ignoring StorageBasedRemediationConfig in untrusted namespace", "namespace", req.Namespace, "name", req.Name)
+		return ctrl.Result{}, nil
+	}
+
 	logger := log.FromContext(ctx).WithName("sbrconfig-controller").WithValues(
 		"request", req.NamespacedName,
 		"controller", "StorageBasedRemediationConfig",
@@ -1485,6 +1492,11 @@ func (r *StorageBasedRemediationConfigReconciler) buildDaemonSet(sbrConfig *medi
 									},
 								},
 								{
+									// The agent may run outside the operator's own namespace.
+									Name:  boundary.DefaultOperatorNamespaceEnv,
+									Value: r.trust.OperatorNamespace(),
+								},
+								{
 									Name: "POD_NAMESPACE",
 									ValueFrom: &corev1.EnvVarSource{
 										FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"},
@@ -2066,6 +2078,12 @@ func (r *StorageBasedRemediationConfigReconciler) filterEvents() predicate.Predi
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *StorageBasedRemediationConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	trust, err := boundary.NewTrust(os.Getenv("POD_NAMESPACE"))
+	if err != nil {
+		return err
+	}
+	r.trust = trust
+
 	logger := mgr.GetLogger().WithName("setup").WithValues("controller", "StorageBasedRemediationConfig")
 
 	logger.Info("Setting up StorageBasedRemediationConfig controller")
@@ -2082,7 +2100,7 @@ func (r *StorageBasedRemediationConfigReconciler) SetupWithManager(mgr ctrl.Mana
 		DeleteFunc: func(_ event.DeleteEvent) bool { return true },
 	}
 
-	err := ctrl.NewControllerManagedBy(mgr).
+	err = ctrl.NewControllerManagedBy(mgr).
 		For(&medik8sv1alpha1.StorageBasedRemediationConfig{}).
 		Owns(&appsv1.DaemonSet{}).
 		Owns(&corev1.PersistentVolumeClaim{}).
