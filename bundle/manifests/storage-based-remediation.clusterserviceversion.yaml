@@ -50,18 +50,18 @@ metadata:
       ]
     capabilities: Basic Install
     categories: OpenShift Optional
-    containerImage: quay.io/medik8s/storage-based-remediation-operator:v99.9.9
+    containerImage: quay.io/medik8s/storage-based-remediation-operator:v5.9.0
     createdAt: ""
     description: Storage-Based Remediation Operator for remediating nodes using storage-based
       fencing (SBD/STONITH).
-    olm.skipRange: '>=0.3.0 <99.9.9'
+    olm.skipRange: '>=0.3.0 <5.9.0'
     operatorframework.io/suggested-namespace: openshift-workload-availability
     operatorframework.io/suggested-namespace-template: '{"kind":"Namespace","apiVersion":"v1","metadata":{"name":"openshift-workload-availability","annotations":{"openshift.io/node-selector":""}}}'
     operators.operatorframework.io/builder: operator-sdk-v1.42.2
     operators.operatorframework.io/project_layout: go.kubebuilder.io/v4
     repository: https://github.com/medik8s/storage-based-remediation
     support: Medik8s
-  name: storage-based-remediation.v99.9.9
+  name: storage-based-remediation.v5.9.0
   namespace: placeholder
 spec:
   apiservicedefinitions: {}
@@ -344,8 +344,8 @@ spec:
                     fieldRef:
                       fieldPath: metadata.namespace
                 - name: RELATED_IMAGE_AGENT
-                  value: quay.io/medik8s/storage-based-remediation-agent:v99.9.9
-                image: quay.io/medik8s/storage-based-remediation-operator:v99.9.9
+                  value: quay.io/medik8s/storage-based-remediation-agent:v5.9.0
+                image: quay.io/medik8s/storage-based-remediation-operator:v5.9.0
                 livenessProbe:
                   httpGet:
                     path: /healthz
@@ -451,7 +451,7 @@ spec:
     name: medik8s
     url: https://github.com/medik8s
   relatedImages:
-  - image: quay.io/medik8s/storage-based-remediation-agent:v99.9.9
+  - image: quay.io/medik8s/storage-based-remediation-agent:v5.9.0
     name: agent
-  version: 99.9.9
-  replaces: storage-based-remediation.v5.8.0
+  version: 5.9.0
+  replaces: storage-based-remediation.v5.8.1
