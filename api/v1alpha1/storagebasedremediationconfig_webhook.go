@@ -37,10 +37,6 @@ type StorageBasedRemediationConfigValidator struct{}
 func (v *StorageBasedRemediationConfigValidator) ValidateCreate(ctx context.Context, sbrConfig *StorageBasedRemediationConfig) (admission.Warnings, error) {
 	sbrConfigLog.Info("validate create", "name", sbrConfig.Name, "namespace", sbrConfig.Namespace)
 
-	if err := ValidateTrustedNamespace("StorageBasedRemediationConfig", sbrConfig.Name, sbrConfig.Namespace); err != nil {
-		return nil, err
-	}
-
 	// Validate the StorageBasedRemediationConfig spec
 	if err := sbrConfig.Spec.ValidateAll(); err != nil {
 		return nil, fmt.Errorf("StorageBasedRemediationConfig spec validation failed: %w", err)
@@ -59,10 +55,6 @@ func (v *StorageBasedRemediationConfigValidator) ValidateUpdate(
 	oldSbrConfig, sbrConfig *StorageBasedRemediationConfig,
 ) (admission.Warnings, error) {
 	sbrConfigLog.Info("validate update", "name", sbrConfig.Name, "namespace", sbrConfig.Namespace)
-
-	if err := ValidateTrustedNamespace("StorageBasedRemediationConfig", sbrConfig.Name, sbrConfig.Namespace); err != nil {
-		return nil, err
-	}
 
 	// Validate the StorageBasedRemediationConfig spec
 	if err := sbrConfig.Spec.ValidateAll(); err != nil {
