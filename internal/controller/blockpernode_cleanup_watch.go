@@ -189,7 +189,8 @@ func (r *SBRRemediationReconciler) setupBlockPerNodeCleanupWatches(
 }
 
 // cleanupRequestHandler enqueues the request that changed, and cancels the
-// scan that the change invalidated. The reporting annotation alone cancels
+// scan that the change invalidated. On deletion it also enqueues the target
+// Node for orphan reconciliation. The reporting annotation alone cancels
 // nothing and enqueues nothing: it cannot change cleanup eligibility, and a
 // report reservation would otherwise re-run a full scan on every peer for
 // the cost of an annotation write.
@@ -212,6 +213,9 @@ func (r *SBRRemediationReconciler) cleanupRequestHandler() handler.EventHandler 
 			enqueueRequest(q, e.Object)
 			if sbr, ok := e.Object.(*medik8sv1alpha1.StorageBasedRemediation); ok {
 				r.cleanupScans.cancelForCR(sbr.UID)
+				if nodeName := targetNodeName(sbr); nodeName != "" {
+					q.Add(reconcile.Request{NamespacedName: types.NamespacedName{Name: nodeName}})
+				}
 			}
 		},
 		GenericFunc: func(_ context.Context, e event.GenericEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {

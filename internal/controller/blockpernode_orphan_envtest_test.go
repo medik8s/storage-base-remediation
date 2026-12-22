@@ -32,10 +32,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/medik8s/common/pkg/annotations"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -107,16 +109,19 @@ var _ = Describe("BlockPerNode release and access: orphaned owners", func() {
 			"only the released owner field leaves the record")
 	})
 
-	It("A35: requires the same live absent-owner checks after ownership survived a forced finalizer removal", func() {
+	It("A35: releases orphaned restrictions on request deletion without a later Node write", func() {
 		scope := startReleaseScope()
-		node := scope.releaseNode(releaseName("node"))
-		// The owner CR starts with a finalizer: its deletion then hangs on
-		// that finalizer until the test removes it explicitly, which is the
-		// Forced finalizer removal input - the saved Node owner survives it.
+		// An unassigned Node keeps the controller from adding its own
+		// finalizer and releasing restrictions before the request disappears.
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: releaseName("node")}}
+		Expect(scope.admin.Create(scope.ctx, node)).To(Succeed())
 		owner := &medik8sv1alpha1.StorageBasedRemediation{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:       releaseName("owner"),
-				Namespace:  scope.requestNS,
+				Name:      releaseName("owner"),
+				Namespace: scope.requestNS,
+				Annotations: map[string]string{
+					annotations.NodeNameAnnotation: node.Name,
+				},
 				Finalizers: []string{"test.medik8s.io/hold"},
 			},
 		}
@@ -126,7 +131,7 @@ var _ = Describe("BlockPerNode release and access: orphaned owners", func() {
 		// The ownership is written while the owner lives: the checks must
 		// protect it.
 		scope.releaseSeedRestrictions(node.Name,
-			noderestrictions.Record{CordonOwnerUID: owner.UID}, true, nil)
+			noderestrictions.Record{CordonOwnerUID: owner.UID, OOSOwnerUID: owner.UID}, true, exactTaint())
 		Consistently(func() bool {
 			return scope.releaseLiveNode(node.Name).Spec.Unschedulable
 		}, 2*time.Second, 200*time.Millisecond).Should(BeTrue(),
@@ -135,33 +140,31 @@ var _ = Describe("BlockPerNode release and access: orphaned owners", func() {
 		// The deletion starts and hangs on the finalizer: the owner is
 		// deleting but still live.
 		Expect(scope.admin.Delete(scope.ctx, owner)).To(Succeed())
-		scope.releaseSeedAnnotation(node.Name, "example.test/trigger", "deleting")
 		Consistently(func() bool {
 			return scope.releaseLiveNode(node.Name).Spec.Unschedulable
 		}, 2*time.Second, 200*time.Millisecond).Should(BeTrue(),
 			"a deleting owner still counts as live before the removal")
 
-		// The forced removal: the finalizer goes while the deletion is
-		// pending - no release path runs for the request - and the saved
-		// owner record stays on the Node.
+		// Remove the test finalizer to complete deletion while the Node
+		// still carries the owner's restrictions.
 		live := scope.releaseLiveRequest(owner)
+		Expect(live.DeletionTimestamp.IsZero()).To(BeFalse())
+		Expect(live.Finalizers).To(Equal([]string{"test.medik8s.io/hold"}))
 		live.Finalizers = nil
 		Expect(scope.admin.Update(scope.ctx, live)).To(Succeed())
 		Eventually(func() bool {
 			err := scope.admin.Get(scope.ctx, client.ObjectKeyFromObject(owner),
 				&medik8sv1alpha1.StorageBasedRemediation{})
-			return err != nil
+			return apierrors.IsNotFound(err)
 		}, 10*time.Second, 100*time.Millisecond).Should(BeTrue(),
 			"the forced finalizer removal completed the deletion")
 
-		// A later Node change schedules the orphan route, which repeats the
-		// live absent-owner check before it releases.
-		scope.releaseSeedAnnotation(node.Name, "example.test/trigger", "late")
 		Eventually(func() bool {
-			return !scope.releaseLiveNode(node.Name).Spec.Unschedulable
+			fresh := scope.releaseLiveNode(node.Name)
+			_, owned := fresh.Annotations[noderestrictions.AnnotationKey]
+			return !fresh.Spec.Unschedulable && cleanupExactTaint(fresh) == nil && !owned
 		}, 20*time.Second, 200*time.Millisecond).Should(BeTrue(),
-			"the orphan release follows the same live checks")
-		Expect(scope.releaseRecord(node.Name)).To(Equal(noderestrictions.Record{}))
+			"the request deletion releases the cordon, taint, and owner record without a later Node write")
 	})
 
 	It("A36: protects a cross-namespace owner through its whole lifetime, including its deletion window", func() {

@@ -232,7 +232,15 @@ var _ = Describe("BlockPerNode S2: concurrency and release", Ordered, SpecPriori
 			Expect(k8sClient.Delete(ctx, orphan)).To(Succeed())
 			bpnWaitGone(orphan, 2*time.Minute)
 
-			By("replaying a late owned Node write after the request disappeared")
+			restrictionsReleased := func() bool {
+				return !bpnNode(other).Spec.Unschedulable && !bpnHasOOTSTaintKey(other) &&
+					!bpnHasOwnerAnnotation(other)
+			}
+			By("waiting for request deletion to release the restrictions without a Node write from the test")
+			Eventually(restrictionsReleased, 3*time.Minute, 5*time.Second).Should(BeTrue(),
+				"the request deletion must release the cordon, taint, and owner record")
+
+			By("replaying a late owned Node write after the restrictions were released")
 			Eventually(func() error {
 				node := bpnNode(other)
 				node.Spec.Unschedulable = true
@@ -249,18 +257,9 @@ var _ = Describe("BlockPerNode S2: concurrency and release", Ordered, SpecPriori
 				node.Annotations[noderestrictions.AnnotationKey] = " " + savedOwner
 				return k8sClient.Update(ctx, node)
 			}, 20*time.Second, time.Second).Should(Succeed())
-			By("waiting for the peers to release the orphaned restrictions through the Node watch")
-			Eventually(func() bool {
-				node := bpnNode(other)
-				return !node.Spec.Unschedulable && !bpnHasOOTSTaintKey(other) &&
-					!bpnHasOwnerAnnotation(other)
-			}, 3*time.Minute, 5*time.Second).Should(BeTrue(),
-				"a restriction whose owner has no live request must be released through the Node watch")
-			bpnWaitSchedulable(other, 3*time.Minute)
-			Eventually(func() bool {
-				return !bpnHasOOTSTaintKey(other)
-			}, 3*time.Minute, 2*time.Second).Should(BeTrue(),
-				"a late taint write that outlived its request must be released again")
+			By("waiting for the Node watch to release the late write")
+			Eventually(restrictionsReleased, 3*time.Minute, 5*time.Second).Should(BeTrue(),
+				"the Node watch must release the late cordon, taint, and owner record")
 
 			By("seeding a synthetic owner record for a request that never existed")
 			bpnCordon(other)
