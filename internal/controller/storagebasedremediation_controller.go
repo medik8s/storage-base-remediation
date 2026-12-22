@@ -826,9 +826,15 @@ func removeTaint(taints *[]corev1.Taint, target corev1.Taint) bool {
 	return removed
 }
 
+// newNamespaceTrust builds the trusted-namespace boundary (CVE-2026-133354).
+// MachineHealthCheck creates remediation requests in openshift-machine-api.
+func newNamespaceTrust(namespace string) (*boundary.Trust, error) {
+	return boundary.NewTrust(namespace, boundary.WithTrustedNamespaces("openshift-machine-api"))
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *SBRRemediationReconciler) SetupWithManager(mgr ctrl.Manager, suffix string) error {
-	trust, err := boundary.NewTrust(os.Getenv(boundary.DefaultOperatorNamespaceEnv))
+	trust, err := newNamespaceTrust(os.Getenv(boundary.DefaultOperatorNamespaceEnv))
 	if err != nil {
 		return err
 	}
