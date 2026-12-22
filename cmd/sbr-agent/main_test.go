@@ -57,6 +57,13 @@ func (sbrAgentTestOpener) Open(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDWR|os.O_SYNC, 0)
 }
 
+func TestMain(m *testing.M) {
+	if err := os.Setenv("DEPLOYMENT_NAMESPACE", "default"); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
+
 func init() {
 	// Same reason as internal/blockdevice/blockdevice_test.go: temp files used in
 	// preflight and fence-flow tests cannot use O_DIRECT with unaligned I/O on CI.

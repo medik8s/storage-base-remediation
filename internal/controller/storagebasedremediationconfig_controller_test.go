@@ -179,6 +179,7 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 
 			By("initializing controller reconciler")
 			controllerReconciler = &StorageBasedRemediationConfigReconciler{
+				trust:  testNamespaceTrust(namespace),
 				Client: k8sClient,
 				Scheme: k8sClient.Scheme(),
 			}
@@ -520,6 +521,7 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 
 			By("initializing controller reconciler")
 			controllerReconciler = &StorageBasedRemediationConfigReconciler{
+				trust:  testNamespaceTrust(namespace),
 				Client: k8sClient,
 				Scheme: k8sClient.Scheme(),
 			}
@@ -1055,6 +1057,7 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 
 			mockRecorder = mocks.NewMockEventRecorder()
 			controllerReconciler = &StorageBasedRemediationConfigReconciler{
+				trust:    testNamespaceTrust(namespace),
 				Client:   k8sClient,
 				Scheme:   k8sClient.Scheme(),
 				Recorder: mockRecorder,
@@ -1455,6 +1458,7 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 
 		It("should create a controller reconciler successfully", func() {
 			reconciler := &StorageBasedRemediationConfigReconciler{
+				trust:  testNamespaceTrust(namespace),
 				Client: k8sClient,
 				Scheme: k8sClient.Scheme(),
 			}
@@ -1488,6 +1492,7 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 			// Create reconciler with mock event recorder
 			mockEventRecorder = mocks.NewMockEventRecorder()
 			validationReconciler = &StorageBasedRemediationConfigReconciler{
+				trust:    testNamespaceTrust(validationNamespace),
 				Client:   k8sClient,
 				Scheme:   k8sClient.Scheme(),
 				Recorder: mockEventRecorder,
@@ -1696,6 +1701,7 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 			})).To(Succeed())
 
 			pvPatchReconciler = &StorageBasedRemediationConfigReconciler{
+				trust:  testNamespaceTrust(pvPatchNamespace),
 				Client: k8sClient,
 				Scheme: k8sClient.Scheme(),
 			}
@@ -1805,6 +1811,7 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 			Expect(k8sClient.Create(ctx, testNamespace)).To(Succeed())
 
 			blockReconciler = &StorageBasedRemediationConfigReconciler{
+				trust:  testNamespaceTrust(blockNamespace),
 				Client: k8sClient,
 				Scheme: k8sClient.Scheme(),
 			}
