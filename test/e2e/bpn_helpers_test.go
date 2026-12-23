@@ -710,16 +710,93 @@ func bpnCondition(cr *medik8sv1alpha1.StorageBasedRemediation, name string) *met
 	return meta.FindStatusCondition(cr.Status.Conditions, name)
 }
 
+// bpnImmutableStatusField names the immutable status field the API rejected,
+// or returns an empty string for every other error. The CEL rules of the
+// request reject any change to a recorded nodeUID, configUID, beforeBootID,
+// or oosConfirmedAt with the same message suffix.
+func bpnImmutableStatusField(err error) string {
+	if !apierrors.IsInvalid(err) {
+		return ""
+	}
+	for _, field := range []string{"nodeUID", "configUID", "beforeBootID", "oosConfirmedAt"} {
+		if strings.Contains(err.Error(), field+" cannot change or be removed") {
+			return field
+		}
+	}
+	return ""
+}
+
 // bpnSeedStatus applies a status mutation through the status subresource,
 // retrying conflicts. The CEL rules make the seeded fields immutable after
-// their first write, which is exactly what the cases under test rely on.
+// their first write, which is exactly what the cases under test rely on. An
+// immutable-field rejection cannot succeed on any retry, so it stops the
+// seeding at once and names the field. Only transient errors such as update
+// conflicts keep retrying.
 func bpnSeedStatus(cr *medik8sv1alpha1.StorageBasedRemediation, mutate func(*medik8sv1alpha1.StorageBasedRemediation)) {
 	Eventually(func() error {
 		current := bpnGetCR(cr)
 		mutate(current)
-		return k8sClient.Status().Update(ctx, current)
+		err := k8sClient.Status().Update(ctx, current)
+		if err == nil {
+			return nil
+		}
+		if field := bpnImmutableStatusField(err); field != "" {
+			return StopTrying(fmt.Sprintf(
+				"seeding is impossible: an actor recorded %s first and the API rejected every change to it",
+				field)).Wrap(err)
+		}
+		return err
 	}, 2*time.Minute, 2*time.Second).Should(Succeed(),
 		"seeding the remediation status through the status subresource failed")
+}
+
+// bpnSetDetectOnly stores the configuration's detect-only mode. The stored
+// spec is the hold itself: every agent gate that can act on a request
+// resolves the bound configuration through the live API reader before each
+// cordon, acceptance, boot ID recording, reboot choice, and OOS
+// confirmation, so the stored switch binds every action the agents attempt
+// afterwards. The helper does not wait for the agent DaemonSet rollout the
+// change also triggers: no request gate reads the pod's command-line flag,
+// so a pod that still runs the previous flag value holds the request exactly
+// the same.
+func bpnSetDetectOnly(configName string, enabled bool) {
+	mode := medik8sv1alpha1.DetectOnlyModeDisabled
+	if enabled {
+		mode = medik8sv1alpha1.DetectOnlyModeEnabled
+	}
+	Eventually(func() error {
+		current := &medik8sv1alpha1.StorageBasedRemediationConfig{}
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: testNamespace.Name, Name: configName}, current); err != nil {
+			return err
+		}
+		if current.Spec.DetectOnlyMode != nil && *current.Spec.DetectOnlyMode == mode {
+			return nil
+		}
+		current.Spec.DetectOnlyMode = &mode
+		return k8sClient.Update(ctx, current)
+	}, 2*time.Minute, 3*time.Second).Should(Succeed(),
+		"switching the detect-only mode of the configuration failed")
+}
+
+// bpnCreateHeldRemediation creates a request no agent can act on, runs the
+// seed mutations while every action is held, and then restores normal
+// execution. Detect-only mode is stored before the request exists, and every
+// agent gate re-reads the live configuration before each action, so no
+// reconcile can cordon, accept, record status.beforeBootID, confirm OOS, or
+// choose a reboot before seed returns: the hold does not depend on the
+// interval between the creation and the first reconcile. The seeded
+// beforeBootID differs from the live boot ID, so the executor's
+// original-record comparison sees an ended boot and skips the reboot when
+// execution resumes.
+func bpnCreateHeldRemediation(
+	configName, namespace, nodeName string,
+	seed func(*medik8sv1alpha1.StorageBasedRemediation),
+) *medik8sv1alpha1.StorageBasedRemediation {
+	bpnSetDetectOnly(configName, true)
+	cr := bpnCreateRemediation(namespace, nodeName)
+	seed(cr)
+	bpnSetDetectOnly(configName, false)
+	return cr
 }
 
 // bpnSeedOOSConfirmedAt backdates the first OOS confirmation time. Deadline
@@ -1032,23 +1109,378 @@ func bpnDeleteAgentPod(configName, nodeName string) {
 	}, 2*time.Minute, time.Second).Should(BeTrue(), "the replacement agent did not mount its probe")
 }
 
-// bpnWaitAgentPod waits for a ready agent pod on the node.
+// bpnWaitAgentPod waits for a ready agent pod on the node. The pod must not
+// be deleting: a deleting pod keeps its container only until its replacement
+// exists, so it must never satisfy a wait that anchors later work to the
+// pod it found. A pod on a node without API access stays unready, so this
+// wait applies to one named node only and never to the whole DaemonSet.
 func bpnWaitAgentPod(configName, nodeName string, timeout time.Duration) {
-	Eventually(func() bool {
-		pod := bpnAgentPodOn(configName, nodeName)
+	Eventually(func() error {
+		pods := &corev1.PodList{}
+		if err := k8sClient.List(ctx, pods,
+			client.InNamespace(testNamespace.Name),
+			client.MatchingLabels{"sbrconfig": configName, "app": "sbr-agent"}); err != nil {
+			return err
+		}
+		var pod *corev1.Pod
+		for i := range pods.Items {
+			if pods.Items[i].Spec.NodeName != nodeName || pods.Items[i].DeletionTimestamp != nil {
+				continue
+			}
+			if pod != nil {
+				return fmt.Errorf("two non-deleting agent pods run on %s", nodeName)
+			}
+			pod = &pods.Items[i]
+		}
 		if pod == nil {
-			return false
+			return fmt.Errorf("no non-deleting agent pod runs on %s", nodeName)
 		}
 		if pod.Status.Phase != corev1.PodRunning {
-			return false
+			return fmt.Errorf("the agent pod %s on %s is not running", pod.Name, nodeName)
 		}
 		for _, condition := range pod.Status.Conditions {
 			if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
-				return true
+				return nil
 			}
 		}
-		return false
-	}, timeout, 3*time.Second).Should(BeTrue(), "no ready agent pod on %s", nodeName)
+		return fmt.Errorf("the agent pod %s on %s is not ready", pod.Name, nodeName)
+	}, timeout, 3*time.Second).Should(Succeed(), "no ready, non-deleting agent pod on %s", nodeName)
+}
+
+// bpnWaitAgentDaemonSetSettled waits until the configuration controller
+// processed the generation that the configuration carries at call time, and
+// until the agent DaemonSet finished the rollout of that generation's pod
+// template. A detect-only mode switch changes the pod template, so the
+// switch can replace an agent pod at any time before the rollout settles. A
+// replacement pod owns a new ephemeral probe claim, and a device fault that
+// the earlier pod's volume carried does not reach the replacement. After
+// this wait returns, the pod set is stable until the configuration changes
+// again. The wait does not require ready pods: a node without API access
+// cannot keep its agent ready, and such a node is a valid part of the peer
+// suites.
+func bpnWaitAgentDaemonSetSettled(configName string, timeout time.Duration) {
+	config := &medik8sv1alpha1.StorageBasedRemediationConfig{}
+	ExpectWithOffset(1, k8sClient.Get(ctx, types.NamespacedName{
+		Namespace: testNamespace.Name, Name: configName,
+	}, config)).To(Succeed())
+	generation := config.Generation
+	Eventually(func() error {
+		return bpnAgentDaemonSetFinalErr(configName, generation)
+	}, timeout, 5*time.Second).Should(Succeed(),
+		"the agent DaemonSet did not settle on the current configuration generation")
+}
+
+// bpnAgentDaemonSetFinalErr reports whether the configuration controller
+// processed the given generation and the agent DaemonSet carries that
+// generation's pod template fully rolled out. The controller records the
+// processed generation in the ObservedGeneration of the
+// WatcherResourcesReady condition, and it applies the desired DaemonSet
+// template before it writes that condition. The template check compares the
+// live pod template against the final state: the detect-only template is
+// the only one that carries the detect-only flag, so a template from an
+// earlier generation keeps this check pending.
+func bpnAgentDaemonSetFinalErr(configName string, generation int64) error {
+	current := &medik8sv1alpha1.StorageBasedRemediationConfig{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{
+		Namespace: testNamespace.Name, Name: configName,
+	}, current); err != nil {
+		return err
+	}
+	condition := current.GetCondition(medik8sv1alpha1.SBRConfigConditionWatcherResourcesReady)
+	if condition == nil {
+		return fmt.Errorf("the watcher-resources condition is absent")
+	}
+	if condition.ObservedGeneration < generation {
+		return fmt.Errorf("the configuration controller observed generation %d, want at least %d",
+			condition.ObservedGeneration, generation)
+	}
+	daemonSet := &appsv1.DaemonSet{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{
+		Namespace: testNamespace.Name,
+		Name:      "sbr-agent-" + configName,
+	}, daemonSet); err != nil {
+		return err
+	}
+	for _, container := range daemonSet.Spec.Template.Spec.Containers {
+		for _, arg := range container.Args {
+			if strings.Contains(arg, "--detect-only-mode=true") {
+				return fmt.Errorf("the agent DaemonSet still carries the detect-only pod template")
+			}
+		}
+	}
+	if daemonSet.Status.ObservedGeneration < daemonSet.Generation {
+		return fmt.Errorf("observed generation %d is behind generation %d",
+			daemonSet.Status.ObservedGeneration, daemonSet.Generation)
+	}
+	if daemonSet.Status.UpdatedNumberScheduled != daemonSet.Status.DesiredNumberScheduled {
+		return fmt.Errorf("updated %d of %d pods",
+			daemonSet.Status.UpdatedNumberScheduled, daemonSet.Status.DesiredNumberScheduled)
+	}
+	return nil
+}
+
+// bpnClearStorageCondition removes the storage condition from the node and
+// confirms the absence through a live read. The agent re-publishes the
+// condition while its probe is blocked, so a later True condition is fresh
+// evidence that the current agent process produced. The removal retries
+// because the agent can re-write the condition between the update and the
+// confirming read.
+func bpnClearStorageCondition(nodeName string) {
+	Eventually(func() error {
+		node := &corev1.Node{}
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: nodeName}, node); err != nil {
+			return err
+		}
+		kept := make([]corev1.NodeCondition, 0, len(node.Status.Conditions))
+		for _, condition := range node.Status.Conditions {
+			if condition.Type == blockpernode.StorageCondition {
+				continue
+			}
+			kept = append(kept, condition)
+		}
+		if len(kept) == len(node.Status.Conditions) {
+			return nil
+		}
+		node.Status.Conditions = kept
+		if err := k8sClient.Status().Update(ctx, node); err != nil {
+			return err
+		}
+		current := &corev1.Node{}
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: nodeName}, current); err != nil {
+			return err
+		}
+		for _, condition := range current.Status.Conditions {
+			if condition.Type == blockpernode.StorageCondition {
+				return fmt.Errorf("the storage condition reappeared on %s", nodeName)
+			}
+		}
+		return nil
+	}, 2*time.Minute, 3*time.Second).Should(Succeed(),
+		"removing the storage condition from %s failed", nodeName)
+}
+
+// bpnProbeIdentity captures the identities of one stable agent pod and the
+// probe claim it owns. The identity is selected once and stays the anchor of
+// every later probe check of the case.
+type bpnProbeIdentity struct {
+	podName   string
+	podUID    types.UID
+	claimName string
+	claimUID  types.UID
+}
+
+// bpnSelectProbeIdentity selects the node's current agent pod and returns the
+// identities of the pod and its probe claim. The pod must not be deleting: a
+// deleting pod keeps its container and its claim only until its replacement
+// exists, so anchoring the proof to it would let the proof silently move to
+// a different probe. Exactly one non-deleting agent pod must run on the
+// node. The claim name follows the production derivation: the ephemeral
+// volume blockpernode.ProbeVolume of the pod names the claim, and the claim
+// must exist, be bound, and be owned by that pod.
+func bpnSelectProbeIdentity(configName, nodeName string) (bpnProbeIdentity, error) {
+	pods := &corev1.PodList{}
+	if err := k8sClient.List(ctx, pods,
+		client.InNamespace(testNamespace.Name),
+		client.MatchingLabels{"sbrconfig": configName, "app": "sbr-agent"}); err != nil {
+		return bpnProbeIdentity{}, err
+	}
+	var pod *corev1.Pod
+	for i := range pods.Items {
+		if pods.Items[i].Spec.NodeName != nodeName || pods.Items[i].DeletionTimestamp != nil {
+			continue
+		}
+		if pod != nil {
+			return bpnProbeIdentity{}, fmt.Errorf("two non-deleting agent pods run on %s", nodeName)
+		}
+		pod = &pods.Items[i]
+	}
+	if pod == nil {
+		return bpnProbeIdentity{}, fmt.Errorf("no non-deleting agent pod runs on %s", nodeName)
+	}
+	if pod.Status.Phase != corev1.PodRunning {
+		return bpnProbeIdentity{}, fmt.Errorf("the agent pod %s on %s is not running", pod.Name, nodeName)
+	}
+	identity := bpnProbeIdentity{podName: pod.Name, podUID: pod.UID}
+	for _, volume := range pod.Spec.Volumes {
+		if volume.Name == blockpernode.ProbeVolume && volume.Ephemeral != nil {
+			identity.claimName = pod.Name + "-" + volume.Name
+		}
+	}
+	if identity.claimName == "" {
+		return bpnProbeIdentity{}, fmt.Errorf("the agent pod %s carries no ephemeral probe volume", pod.Name)
+	}
+	claim := &corev1.PersistentVolumeClaim{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{
+		Namespace: pod.Namespace, Name: identity.claimName,
+	}, claim); err != nil {
+		return bpnProbeIdentity{}, err
+	}
+	if claim.Status.Phase != corev1.ClaimBound {
+		return bpnProbeIdentity{}, fmt.Errorf("the probe claim %s is not bound", identity.claimName)
+	}
+	owned := false
+	for _, owner := range claim.OwnerReferences {
+		if owner.UID == pod.UID {
+			owned = true
+		}
+	}
+	if !owned {
+		return bpnProbeIdentity{}, fmt.Errorf(
+			"the probe claim %s is not owned by the agent pod %s", identity.claimName, pod.Name)
+	}
+	identity.claimUID = claim.UID
+	return identity, nil
+}
+
+// bpnVerifyProbeIdentity verifies that the retained agent pod and its probe
+// claim are still in place. The retained pod must still run on the node, must
+// not be deleting, and must still own a bound claim with the retained claim
+// identity. The verification never adopts a replacement: when the retained
+// pod disappeared or started deleting, it reports the loss, so the caller
+// fails the spec instead of moving the proof to a different probe.
+func bpnVerifyProbeIdentity(configName, nodeName string, retained bpnProbeIdentity) error {
+	pods := &corev1.PodList{}
+	if err := k8sClient.List(ctx, pods,
+		client.InNamespace(testNamespace.Name),
+		client.MatchingLabels{"sbrconfig": configName, "app": "sbr-agent"}); err != nil {
+		return err
+	}
+	var pod *corev1.Pod
+	for i := range pods.Items {
+		if pods.Items[i].Spec.NodeName == nodeName && pods.Items[i].UID == retained.podUID {
+			pod = &pods.Items[i]
+		}
+	}
+	if pod == nil {
+		return fmt.Errorf("the retained agent pod %s no longer runs on %s", retained.podName, nodeName)
+	}
+	if pod.DeletionTimestamp != nil {
+		return fmt.Errorf("the retained agent pod %s on %s is deleting", retained.podName, nodeName)
+	}
+	if pod.Status.Phase != corev1.PodRunning {
+		return fmt.Errorf("the retained agent pod %s on %s is not running", retained.podName, nodeName)
+	}
+	claimName := ""
+	for _, volume := range pod.Spec.Volumes {
+		if volume.Name == blockpernode.ProbeVolume && volume.Ephemeral != nil {
+			claimName = pod.Name + "-" + volume.Name
+		}
+	}
+	if claimName != retained.claimName {
+		return fmt.Errorf("the retained agent pod %s changed its probe claim: %s, want %s",
+			retained.podName, claimName, retained.claimName)
+	}
+	claim := &corev1.PersistentVolumeClaim{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{
+		Namespace: pod.Namespace, Name: claimName,
+	}, claim); err != nil {
+		return err
+	}
+	if claim.Status.Phase != corev1.ClaimBound {
+		return fmt.Errorf("the retained probe claim %s is not bound", claimName)
+	}
+	if claim.UID != retained.claimUID {
+		return fmt.Errorf("the probe claim of the retained agent pod %s was replaced: %s, want %s",
+			retained.podName, claim.UID, retained.claimUID)
+	}
+	owned := false
+	for _, owner := range claim.OwnerReferences {
+		if owner.UID == pod.UID {
+			owned = true
+		}
+	}
+	if !owned {
+		return fmt.Errorf("the retained probe claim %s is not owned by the retained agent pod %s",
+			claimName, retained.podName)
+	}
+	return nil
+}
+
+// bpnSelectStableProbe selects the node's current agent pod and its probe
+// claim, and returns the identities that every later probe check of the case
+// anchors to. The selection waits until exactly one non-deleting agent pod
+// runs on the node and owns a bound claim, so a rollout that is still
+// replacing a pod keeps the selection waiting.
+func bpnSelectStableProbe(configName, nodeName string) bpnProbeIdentity {
+	var identity bpnProbeIdentity
+	Eventually(func() error {
+		current, err := bpnSelectProbeIdentity(configName, nodeName)
+		if err != nil {
+			return err
+		}
+		identity = current
+		return nil
+	}, 2*time.Minute, 3*time.Second).Should(Succeed(),
+		fmt.Sprintf("no stable agent pod with a bound probe claim was selected on %s", nodeName))
+	return identity
+}
+
+// bpnAssertBlockedProbe verifies that the retained agent pod still actively
+// uses its retained probe claim and that the current probe is blocked. The
+// blocked state must be fresh: the caller removes the storage condition
+// before the fault is applied again, so the True condition this helper waits
+// for reports the state after that removal. A probe that a replacement pod
+// remounted without the fault never produces the fresh condition, so this
+// check fails the spec instead of hiding the loss. The helper re-verifies
+// the retained identities on every poll and never adopts a replacement, so
+// a replacement during the wait fails the spec too.
+func bpnAssertBlockedProbe(configName, nodeName string, retained bpnProbeIdentity) {
+	Eventually(func() error {
+		if err := bpnVerifyProbeIdentity(configName, nodeName, retained); err != nil {
+			return err
+		}
+		node := &corev1.Node{}
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: nodeName}, node); err != nil {
+			return err
+		}
+		blocked := false
+		for _, condition := range node.Status.Conditions {
+			if condition.Type == blockpernode.StorageCondition && condition.Status == corev1.ConditionTrue {
+				blocked = true
+			}
+		}
+		if !blocked {
+			return fmt.Errorf("the storage condition on %s is not True: the probe %s of %s is not blocked",
+				nodeName, retained.claimName, retained.podName)
+		}
+		return nil
+	}, 45*time.Second, 3*time.Second).Should(Succeed(),
+		fmt.Sprintf("the agent pod %s on %s never reported a fresh storage failure through probe %s",
+			retained.podName, nodeName, retained.claimName))
+}
+
+// bpnAssertSameProbe verifies, immediately before the case releases the
+// held lifecycle, that the retained agent pod and the retained probe claim
+// are still in place and not deleting, that the storage condition is still
+// True, and that the agent DaemonSet still carries the template of the
+// configuration's current generation. A pod replacement, a claim
+// replacement, or a template change during the verification window fails the
+// spec instead of letting a different probe carry the case silently.
+func bpnAssertSameProbe(configName, nodeName string, identity bpnProbeIdentity) {
+	config := &medik8sv1alpha1.StorageBasedRemediationConfig{}
+	ExpectWithOffset(1, k8sClient.Get(ctx, types.NamespacedName{
+		Namespace: testNamespace.Name, Name: configName,
+	}, config)).To(Succeed())
+	generation := config.Generation
+	Eventually(func() error {
+		if err := bpnAgentDaemonSetFinalErr(configName, generation); err != nil {
+			return err
+		}
+		if err := bpnVerifyProbeIdentity(configName, nodeName, identity); err != nil {
+			return err
+		}
+		node := &corev1.Node{}
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: nodeName}, node); err != nil {
+			return err
+		}
+		for _, condition := range node.Status.Conditions {
+			if condition.Type == blockpernode.StorageCondition && condition.Status == corev1.ConditionTrue {
+				return nil
+			}
+		}
+		return fmt.Errorf("the storage condition on %s is no longer True", nodeName)
+	}, 2*time.Minute, 3*time.Second).Should(Succeed(),
+		"the agent pod, the probe claim, or the storage report on %s changed during the verification", nodeName)
 }
 
 // Evaluate the unchanged readiness command after a process replacement.

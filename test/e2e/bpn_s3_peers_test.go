@@ -56,8 +56,9 @@ var _ = Describe("BlockPerNode S3: peers", Ordered, SpecPriority(4), Label("e2e"
 			"the single-node configuration must select exactly one node")
 
 		By("creating a request the selected node can only accept for itself")
-		cr := bpnCreateRemediation(testNamespace.Name, target)
-		bpnSeedNoReboot(cr)
+		cr := bpnCreateHeldRemediation(config.Name, testNamespace.Name, target, func(seeded *medik8sv1alpha1.StorageBasedRemediation) {
+			bpnSeedNoReboot(seeded)
+		})
 		bpnWaitAccepted(cr, 2*time.Minute)
 		bpnWaitCordoned(target, 2*time.Minute)
 
@@ -93,9 +94,10 @@ var _ = Describe("BlockPerNode S3: peers", Ordered, SpecPriority(4), Label("e2e"
 		})
 
 		By("creating a request only the target can act on")
-		cr := bpnCreateRemediation(testNamespace.Name, target)
-		bpnSeedNoReboot(cr)
-		bpnSeedOOSConfirmedAt(cr, 4*time.Minute)
+		cr := bpnCreateHeldRemediation(config.Name, testNamespace.Name, target, func(seeded *medik8sv1alpha1.StorageBasedRemediation) {
+			bpnSeedNoReboot(seeded)
+			bpnSeedOOSConfirmedAt(seeded, 4*time.Minute)
+		})
 		accepted := bpnWaitAccepted(cr, 2*time.Minute)
 
 		By("asserting no peer publishes anything while none is eligible")
@@ -145,11 +147,36 @@ var _ = Describe("BlockPerNode S3: peers", Ordered, SpecPriority(4), Label("e2e"
 				bpnFaultBestEffort(blockedPeer, "restore")
 			})
 
-			By("running the target's whole lifecycle: only the blocked peer can confirm OOS")
-			cr := bpnCreateRemediation(testNamespace.Name, target)
-			bpnSeedNoReboot(cr)
-			bpnSeedOOSConfirmedAt(cr, 4*time.Minute)
+			By("holding the lifecycle back with a conflicting taint while the mode switches roll the agents")
+			cr := bpnCreateHeldRemediation(config.Name, testNamespace.Name, target, func(seeded *medik8sv1alpha1.StorageBasedRemediation) {
+				bpnSeedNoReboot(seeded)
+				bpnSeedOOSConfirmedAt(seeded, 4*time.Minute)
+				bpnSetConflictingOOTSTaint(target)
+			})
 			accepted := bpnWaitAccepted(cr, 2*time.Minute)
+
+			By("waiting for the agent rollout the mode switches caused")
+			bpnWaitAgentDaemonSetSettled(config.Name, 5*time.Minute)
+			bpnWaitAgentPod(config.Name, blockedPeer, 2*time.Minute)
+
+			By("selecting the peer's stable agent pod and its probe claim")
+			probe := bpnSelectStableProbe(config.Name, blockedPeer)
+
+			By("removing the storage report, then blocking the peer's current probe")
+			bpnClearStorageCondition(blockedPeer)
+			Eventually(func() error {
+				return bpnFaultErr(blockedPeer, "hang")
+			}, 2*time.Minute, 5*time.Second).Should(Succeed(),
+				"blocking the current probe of %s failed: the fixture did not accept the fault", blockedPeer)
+
+			By("checking the peer's active probe is blocked before it processes the request")
+			bpnAssertBlockedProbe(config.Name, blockedPeer, probe)
+			Expect(bpnTerminalResult(bpnGetCR(cr))).To(BeEmpty(),
+				"the conflicting taint must hold the terminal result until the active probe is verified blocked")
+
+			By("clearing the conflicting taint: only the peer with the blocked probe completes the lifecycle")
+			bpnAssertSameProbe(config.Name, blockedPeer, probe)
+			bpnRemoveOOTSTaints(target)
 			bpnWaitTerminal(cr, controller.ReasonOutOfServiceWaitCompleted, 3*time.Minute)
 			Expect(bpnGetCR(cr).Status.OOSConfirmedAt).NotTo(BeNil(),
 				"the peer with the blocked probe confirmed the taint of another target's request")

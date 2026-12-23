@@ -73,8 +73,9 @@ var _ = Describe("BlockPerNode S2: concurrency and release", Ordered, SpecPriori
 		target := workers[0]
 
 		By("creating the oldest request and a newer one for the same node")
-		first := bpnCreateRemediation(testNamespace.Name, target)
-		bpnSeedNoReboot(first)
+		first := bpnCreateHeldRemediation(config.Name, testNamespace.Name, target, func(seeded *medik8sv1alpha1.StorageBasedRemediation) {
+			bpnSeedNoReboot(seeded)
+		})
 		bpnWaitAccepted(first, 2*time.Minute)
 		firstAccepted := bpnCondition(bpnGetCR(first), string(medik8sv1alpha1.SBRRemediationConditionAccepted))
 
@@ -110,11 +111,9 @@ var _ = Describe("BlockPerNode S2: concurrency and release", Ordered, SpecPriori
 			"a pending request never releases the active request's restriction")
 
 		By("deleting the active request and letting a waiting one act (ordering across namespaces)")
-		third := &medik8sv1alpha1.StorageBasedRemediation{
-			ObjectMeta: metav1.ObjectMeta{Name: target, Namespace: secondNamespace.Name},
-		}
-		Expect(k8sClient.Create(ctx, third)).To(Succeed())
-		bpnSeedNoReboot(third)
+		third := bpnCreateHeldRemediation(config.Name, secondNamespace.Name, target, func(seeded *medik8sv1alpha1.StorageBasedRemediation) {
+			bpnSeedNoReboot(seeded)
+		})
 		DeferCleanup(func() {
 			forced := third.DeepCopy()
 			forced.Finalizers = nil
@@ -177,10 +176,11 @@ var _ = Describe("BlockPerNode S2: concurrency and release", Ordered, SpecPriori
 
 			By("pre-cordoning the node the way an administrator would")
 			bpnCordon(target)
-			cr := bpnCreateRemediation(testNamespace.Name, target)
-			bpnSeedNoReboot(cr)
+			cr := bpnCreateHeldRemediation(config.Name, testNamespace.Name, target, func(seeded *medik8sv1alpha1.StorageBasedRemediation) {
+				bpnSeedNoReboot(seeded)
+				bpnSeedOOSConfirmedAt(seeded, 4*time.Minute)
+			})
 			bpnWaitAccepted(cr, 2*time.Minute)
-			bpnSeedOOSConfirmedAt(cr, 4*time.Minute)
 			bpnWaitTerminal(cr, controller.ReasonOutOfServiceWaitCompleted, 3*time.Minute)
 			record := bpnOwnerRecord(target)
 			Expect(record.CordonOwnerUID).To(BeEmpty(),
@@ -200,10 +200,11 @@ var _ = Describe("BlockPerNode S2: concurrency and release", Ordered, SpecPriori
 
 			By("writing an unreadable owner record and letting a request act through it")
 			bpnSetOwnerAnnotation(target, "this-is-not-json{")
-			cr = bpnCreateRemediation(testNamespace.Name, target)
-			bpnSeedNoReboot(cr)
+			cr = bpnCreateHeldRemediation(config.Name, testNamespace.Name, target, func(seeded *medik8sv1alpha1.StorageBasedRemediation) {
+				bpnSeedNoReboot(seeded)
+				bpnSeedOOSConfirmedAt(seeded, 4*time.Minute)
+			})
 			bpnWaitAccepted(cr, 2*time.Minute)
-			bpnSeedOOSConfirmedAt(cr, 4*time.Minute)
 			bpnWaitTerminal(cr, controller.ReasonOutOfServiceWaitCompleted, 3*time.Minute)
 			bpnWaitEvent("StorageBasedRemediation", cr.Name, controller.ReasonRemediationOwnerAssumed, 2*time.Minute)
 
@@ -217,8 +218,9 @@ var _ = Describe("BlockPerNode S2: concurrency and release", Ordered, SpecPriori
 				"the deleting release removes the unreadable record, the cordon, and the exact OOS taint")
 
 			By("creating a request and forcing its finalizer away while it owns restrictions")
-			orphan := bpnCreateRemediation(testNamespace.Name, other)
-			bpnSeedNoReboot(orphan)
+			orphan := bpnCreateHeldRemediation(config.Name, testNamespace.Name, other, func(seeded *medik8sv1alpha1.StorageBasedRemediation) {
+				bpnSeedNoReboot(seeded)
+			})
 			bpnWaitAccepted(orphan, 2*time.Minute)
 			Eventually(func() bool {
 				return bpnGetCR(orphan).Status.OOSConfirmedAt != nil

@@ -48,8 +48,14 @@ var _ = Describe("BlockPerNode S1: OOS lifecycle", Ordered, SpecPriority(6), Lab
 
 	It("checks the lifecycle, saved times, taint rules, and release with one configuration", func() {
 		config := bpnNewConfig(bpnConfigOptions{
-			name:            "bpn-s1-lifecycle",
-			peerCordonDelay: 5 * time.Second,
+			name: "bpn-s1-lifecycle",
+			// The held creation resumes execution when the seeding is done.
+			// The peer delay must exceed the target's resume path (the
+			// configuration event plus at most one agent pod replacement the
+			// mode switch rolls), so the target keeps the first acceptance and
+			// case 1 keeps its TargetConfirmedCordon reason. No case in this
+			// suite waits for a peer acceptance.
+			peerCordonDelay: 3 * time.Minute,
 			peerOOSDelay:    10 * time.Second,
 		})
 		target := workers[0]
@@ -73,9 +79,10 @@ var _ = Describe("BlockPerNode S1: OOS lifecycle", Ordered, SpecPriority(6), Lab
 
 		By("case 1: the deadline result with all five terminal conditions (groups 4, 5)")
 		startBefore := bpnContainerStart(target)
-		first := bpnCreateRemediation(testNamespace.Name, target)
-		bpnSeedNoReboot(first)
-		bpnSeedOOSConfirmedAt(first, 4*time.Minute)
+		first := bpnCreateHeldRemediation(config.Name, testNamespace.Name, target, func(seeded *medik8sv1alpha1.StorageBasedRemediation) {
+			bpnSeedNoReboot(seeded)
+			bpnSeedOOSConfirmedAt(seeded, 4*time.Minute)
+		})
 		accepted := bpnWaitAccepted(first, 2*time.Minute)
 		Expect(accepted.Reason).To(Equal("TargetConfirmedCordon"),
 			"the target's own acceptance carries the target reason")
@@ -136,9 +143,10 @@ var _ = Describe("BlockPerNode S1: OOS lifecycle", Ordered, SpecPriority(6), Lab
 
 		By("case 2: no early completion while workloads remain, and the deadline result regardless (groups 3, 4)")
 		secondTarget := workers[1]
-		second := bpnCreateRemediation(testNamespace.Name, secondTarget)
-		bpnSeedNoReboot(second)
-		bpnSeedOOSConfirmedAt(second, 2*time.Minute+40*time.Second)
+		second := bpnCreateHeldRemediation(config.Name, testNamespace.Name, secondTarget, func(seeded *medik8sv1alpha1.StorageBasedRemediation) {
+			bpnSeedNoReboot(seeded)
+			bpnSeedOOSConfirmedAt(seeded, 2*time.Minute+40*time.Second)
+		})
 		bpnWaitAccepted(second, 2*time.Minute)
 		bpnWaitCordoned(secondTarget, 2*time.Minute)
 		bpnWaitTerminal(second, controller.ReasonOutOfServiceWaitCompleted, 3*time.Minute)
@@ -162,8 +170,9 @@ var _ = Describe("BlockPerNode S1: OOS lifecycle", Ordered, SpecPriority(6), Lab
 		}, 2*time.Minute, 2*time.Second).Should(BeTrue())
 
 		By("case 3: the peer's own saved window, deleted before any result (group 7)")
-		third := bpnCreateRemediation(testNamespace.Name, target)
-		bpnSeedNoReboot(third)
+		third := bpnCreateHeldRemediation(config.Name, testNamespace.Name, target, func(seeded *medik8sv1alpha1.StorageBasedRemediation) {
+			bpnSeedNoReboot(seeded)
+		})
 		bpnWaitAccepted(third, 2*time.Minute)
 		Eventually(func() bool {
 			return bpnGetCR(third).Status.OOSConfirmedAt != nil
@@ -183,10 +192,11 @@ var _ = Describe("BlockPerNode S1: OOS lifecycle", Ordered, SpecPriority(6), Lab
 			target := workers[2]
 
 			By("pre-occupying the taint key with a conflicting value")
-			cr := bpnCreateRemediation(testNamespace.Name, target)
-			bpnSeedNoReboot(cr)
-			bpnSetConflictingOOTSTaint(target)
-			bpnSeedOOSConfirmedAt(cr, 4*time.Minute)
+			cr := bpnCreateHeldRemediation(config.Name, testNamespace.Name, target, func(seeded *medik8sv1alpha1.StorageBasedRemediation) {
+				bpnSeedNoReboot(seeded)
+				bpnSetConflictingOOTSTaint(target)
+				bpnSeedOOSConfirmedAt(seeded, 4*time.Minute)
+			})
 			bpnWaitAccepted(cr, 2*time.Minute)
 
 			By("holding the result while the conflicting taint occupies the key")

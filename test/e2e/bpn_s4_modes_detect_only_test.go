@@ -194,9 +194,10 @@ var _ = Describe("BlockPerNode S4: detect-only, boot service, mode predicate", O
 		}
 
 		By("starting a request whose OOS policy has not yet matured")
-		cr := bpnCreateRemediation(testNamespace.Name, target)
-		bpnSeedNoReboot(cr)
-		bpnSeedOOSConfirmedAt(cr, 4*time.Minute)
+		cr := bpnCreateHeldRemediation(config.Name, testNamespace.Name, target, func(seeded *medik8sv1alpha1.StorageBasedRemediation) {
+			bpnSeedNoReboot(seeded)
+			bpnSeedOOSConfirmedAt(seeded, 4*time.Minute)
+		})
 		accepted := bpnWaitAccepted(cr, 2*time.Minute)
 		seededAt := bpnGetCR(cr).Status.OOSConfirmedAt.Time
 
