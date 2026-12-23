@@ -13,7 +13,7 @@ metadata:
     operatorframework.io/suggested-namespace-template: '{"kind":"Namespace","apiVersion":"v1","metadata":{"name":"openshift-workload-availability","annotations":{"openshift.io/node-selector":""}}}'
     repository: https://github.com/medik8s/storage-based-remediation
     support: Medik8s
-  name: storage-based-remediation.v0.3.2
+  name: storage-based-remediation.v0.3.3
   namespace: placeholder
 spec:
   apiservicedefinitions: {}
