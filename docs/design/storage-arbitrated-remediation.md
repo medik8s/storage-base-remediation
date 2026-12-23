@@ -174,7 +174,7 @@ See Section 5.6 for reboot decisions, Section 5.7 for boot ID checks, and Sectio
 | Field | Effective default | Validation | Meaning |
 |---|---|---|---|
 | `sharedStorageVolumeMode` | `Filesystem` | `Filesystem`, `Block`, or `BlockPerNode` | Existing shared Filesystem, existing shared Block, or one per-node Block probe with read-only watchers. |
-| `watchdogPath` | `/dev/watchdog` | Host watchdog device path. | The local agent opens this device under the host lock. |
+| `watchdogPath` | `/dev/watchdog` | Host watchdog device path. | The local agent qualifies this device under the host lock. If its directory has no watchdog character device, the agent loads `softdog` and qualifies `watchdog` in that directory. An existing invalid device prevents this fallback. |
 | `ioTimeout` | `15s` in `BlockPerNode`, `2s` in existing modes | Duration from `1s` through `10m`. Valid in all modes. | Complete probe deadline in BlockPerNode. Existing behavior in shared modes. |
 | `sbrTimeoutSeconds` | Existing `30` | Existing integer range `10–300` | Supplies the BlockPerNode evaluation and probe interval. |
 | `maxConsecutiveFailures` | Existing `7` | Existing integer range `2–32` | Consecutive failed local evaluations before the agent reports unhealthy storage. Watcher expiry uses Section 5.5. |
@@ -267,7 +267,7 @@ Use separate time limits for API calls, journal access, workload observations, a
 | `sharedStorageVolumeMode: Block` | Existing shared ReadWriteMany (RWX) Block behavior. | Not selected. |
 | `sharedStorageVolumeMode: BlockPerNode` | Not selected. | One ReadWriteMany (RWX) Block claim per agent Pod. Only that agent writes it. |
 | `sharedStorageClass` | Existing shared-storage validation and provisioning. | Required. Selects one StorageClass for per-node probes. It must support dynamic RWX Block provisioning and concurrent read-only watchers. |
-| `watchdogPath` | Existing behavior. | The local agent opens the watchdog at the same path. The local agent controls the watchdog. |
+| `watchdogPath` | Existing behavior. | The local agent qualifies and controls this device. If its directory has no watchdog character device, the agent loads `softdog` with `soft_margin=60`. The agent qualifies `watchdog` in the same directory before arming it. An existing invalid device prevents this fallback. A failed load or qualification produces a warning, and the agent continues without watchdog coverage. |
 | `nodeSelector` omitted or empty | Existing worker-node selection. | Same worker-node selection. The effective selector includes Linux nodes only. |
 | `sbrTimeoutSeconds` | Existing timeout and derived intervals. | The evaluation interval is one sixth of this duration, with a minimum of one second. |
 | `maxConsecutiveFailures` | Existing counter behavior. | Sets how many failed evaluations the local agent counts before it declares storage unhealthy. The watcher uses the expiry period in Section 5.5. |

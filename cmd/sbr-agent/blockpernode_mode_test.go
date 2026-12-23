@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"github.com/medik8s/storage-based-remediation/v5/internal/agent"
 	"github.com/medik8s/storage-based-remediation/v5/internal/blockpernode"
 	"github.com/medik8s/storage-based-remediation/v5/internal/hostlock"
+	"github.com/medik8s/storage-based-remediation/v5/internal/watchdog"
 )
 
 // testReporterNode and testProbeDevice identify the fake probe used by the
@@ -117,6 +120,7 @@ func TestBlockPerNodePetInterval(t *testing.T) {
 		{name: "minimum keeps 3:1 margin", timeout: agent.MinWatchdogTimeout, want: agent.MinPetInterval},
 		{name: "derived interval", timeout: 8 * time.Second, want: 2 * time.Second},
 		{name: "default timeout", timeout: agent.WatchdogTimeoutDefault, want: 15 * time.Second},
+		{name: "softdog timeout", timeout: watchdog.DefaultSoftdogTimeout, want: 15 * time.Second},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -214,9 +218,14 @@ func TestStartBlockPerNodeWatchdogMockModes(t *testing.T) {
 }
 
 func TestStartBlockPerNodeWatchdogInvalidDeviceContinues(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "watchdog")
+	if err := os.Symlink("/dev/null", path); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
 	var reported []string
 	wd, wdCancel, done := startBlockPerNodeWatchdog(
-		context.Background(), "/definitely/not/a/watchdog", false, false,
+		context.Background(), path, false, false,
 		func(eventType, reason, message string) {
 			reported = append(reported, eventType+" "+reason)
 		}, logr.Discard())
@@ -227,6 +236,70 @@ func TestStartBlockPerNodeWatchdogInvalidDeviceContinues(t *testing.T) {
 	// events, not only through logs.
 	if len(reported) != 1 || reported[0] != "Warning WatchdogDeviceInvalid" {
 		t.Fatalf("reported = %v, want one WatchdogDeviceInvalid warning", reported)
+	}
+}
+
+func TestStartBlockPerNodeWatchdogSoftdogFailureContinues(t *testing.T) {
+	for _, loadSucceeds := range []bool{false, true} {
+		t.Run(fmt.Sprintf("module load succeeds=%t", loadSucceeds), func(t *testing.T) {
+			dir := t.TempDir()
+			commandLog := filepath.Join(dir, "commands")
+			loaded := filepath.Join(dir, "loaded")
+			script := `#!/bin/sh
+printf '%s\n' "$*" >> "$SBR_TEST_COMMAND_LOG"
+case "$*" in
+  *modprobe*)
+    if [ "$SBR_TEST_LOAD_SUCCEEDS" = true ]; then
+      : > "$SBR_TEST_LOADED"
+    else
+      exit 1
+    fi
+    ;;
+  *cat*)
+    if [ -f "$SBR_TEST_LOADED" ]; then
+      printf 'softdog 0 0 - Live 0\n'
+    else
+      exit 1
+    fi
+    ;;
+esac
+`
+			if err := os.WriteFile(filepath.Join(dir, "nsenter"), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir)
+			t.Setenv("SBR_TEST_COMMAND_LOG", commandLog)
+			t.Setenv("SBR_TEST_LOADED", loaded)
+			t.Setenv("SBR_TEST_LOAD_SUCCEEDS", fmt.Sprint(loadSucceeds))
+			var events, messages []string
+			wd, cancel, done := startBlockPerNodeWatchdog(
+				context.Background(), filepath.Join(dir, "watchdog1"), false, false,
+				func(eventType, reason, message string) {
+					events = append(events, eventType+" "+reason)
+					messages = append(messages, message)
+				}, logr.Discard())
+			if wd != nil || cancel != nil || done != nil {
+				t.Fatalf("watchdog=%v cancel=%v done=%v, want no coverage", wd, cancel, done)
+			}
+			if len(events) != 1 || events[0] != "Warning WatchdogDeviceInvalid" {
+				t.Fatalf("events=%v, want one WatchdogDeviceInvalid warning", events)
+			}
+			wantMessage := "load softdog"
+			if loadSucceeds {
+				wantMessage = "qualify softdog at " + filepath.Join(dir, "watchdog")
+			}
+			if !strings.Contains(messages[0], wantMessage) {
+				t.Fatalf("warning=%q, want %q", messages[0], wantMessage)
+			}
+			commands, err := os.ReadFile(commandLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantCommand := "--target 1 --mount --uts --ipc --net --pid -- modprobe softdog soft_margin=60\n"
+			if !strings.Contains(string(commands), wantCommand) || strings.Contains(string(commands), "soft_noboot") {
+				t.Fatalf("commands=%q, want production softdog load %q", commands, wantCommand)
+			}
+		})
 	}
 }
 
