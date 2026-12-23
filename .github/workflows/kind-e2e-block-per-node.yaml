@@ -1,0 +1,232 @@
+name: Kind E2E (BlockPerNode)
+
+on:
+  # main* also covers fork branches (main-<topic>), so a push to a fork runs
+  # the suite without opening a PR first.
+  push:
+    branches: [main*, medik8s-*, release-*]
+  # Any target branch: main, medik8s-X.Y, release-X.Y, and cherry-pick PRs.
+  pull_request:
+    branches: ['**']
+  workflow_dispatch: {}
+
+# A single run per pull request or branch, superseding any stale one.
+# Distinct group from kind-e2e.yaml and kind-e2e-block.yaml so the three lanes do not cancel each other.
+concurrency:
+  group: kind-e2e-bpn-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  kind-bpn-e2e:
+    name: Kind E2E (BlockPerNode)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      # Shared dev environment (checked out into .tools below)
+      TOOLS_DIR: ${{ github.workspace }}/.tools
+      MEDIK8S_CLUSTER_NAME: sbr-bpn-ci
+      CONTAINER_TOOL: docker
+
+      # Per-node RWX block storage configuration
+      KIND_BLOCK_STORAGE: "true"
+      KIND_BLOCK_MODE: per-node-rwx
+      KIND_BLOCK_STATE_DIR: ${{ github.workspace }}/dist/bpn-ci
+      KUBECONFIG: ${{ github.workspace }}/dist/bpn-ci/kubeconfig
+      SETUP_NULL_DEVICE_WATCHDOG: "true"
+
+      # Local registry (created by dev-setup)
+      MEDIK8S_REGISTRY_NAME: kind-registry
+      MEDIK8S_REGISTRY_PORT: "5000"
+      IMAGE_REGISTRY: kind-registry:5000/medik8s
+      OPM_RENDER_FLAGS: --skip-tls-verify
+      OPERATOR_NAMESPACE: sbr-operator-system
+
+    steps:
+      - name: Checkout SBR repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install operator-sdk
+        run: |
+          make operator-sdk
+          sudo cp ./bin/operator-sdk /usr/local/bin/
+
+      - name: Load loop and device-mapper kernel modules on runner
+        run: |
+          sudo modprobe loop
+          sudo modprobe dm_mod
+
+      - name: Create Kind cluster with per-node RWX block storage
+        run: make dev-setup
+
+      - name: Prepare operator namespace
+        run: |
+          kubectl create ns ${OPERATOR_NAMESPACE} --dry-run=client -o yaml | kubectl apply -f -
+          kubectl label --overwrite ns ${OPERATOR_NAMESPACE} \
+            pod-security.kubernetes.io/enforce=privileged \
+            pod-security.kubernetes.io/audit=privileged \
+            pod-security.kubernetes.io/warn=privileged
+
+      - name: Build and push operator + agent images
+        run: make build-images push-images
+
+      - name: Build and push OLM bundle
+        run: make bundle bundle-build bundle-push
+
+      - name: Deploy SBR via OLM bundle
+        run: |
+          SBR_TAG=$(make -s print-image-tag)
+          operator-sdk run bundle -n ${OPERATOR_NAMESPACE} --use-http \
+            --timeout 5m \
+            ${IMAGE_REGISTRY}/storage-based-remediation-operator-bundle:${SBR_TAG}
+
+      - name: Wait for operator to be ready
+        run: make dev-wait
+
+      # The BlockPerNode suites require zero StorageBasedRemediationConfig in
+      # the cluster. The step deletes the sample if any deploy path created it.
+      # --ignore-not-found makes the step a safe no-op when the sample is absent.
+      # When the object exists, kubectl delete waits for the operator's
+      # sbr-operator.medik8s.io/cleanup finalizer before returning.
+      - name: Remove sample SBR config if present
+        run: kubectl delete storagebasedremediationconfig -n ${OPERATOR_NAMESPACE} storagebasedremediationconfig-sample --ignore-not-found
+
+      - name: Start kind reboot watcher
+        run: |
+          nohup ${TOOLS_DIR}/dev/kind-reboot-watcher.sh --mode sbr --delay 30 > /tmp/wd-helper.log 2>&1 &
+          echo $! > /tmp/wd-helper.pid
+          disown || true
+          echo "kind reboot watcher started (pid $(cat /tmp/wd-helper.pid))"
+
+      # Agent logs must be snapshotted while the test runs, not collected at teardown.
+      # kubelet garbage-collects /var/log/pods as soon as a pod is deleted, so by teardown the
+      # logs for every healthy node are already gone — the only node that still has them is one
+      # whose kubelet died and could not clean up. That loses exactly the peer agent that
+      # performs the fencing, leaving only the victim.
+      - name: Start agent log collector
+        run: |
+          mkdir -p .tests/agent-logs
+          cat > /tmp/agent-log-collector.sh <<'SCRIPT'
+          #!/usr/bin/env bash
+          while true; do
+            kubectl get pods -A -l app=sbr-agent \
+              -o 'jsonpath={range .items[*]}{.metadata.namespace} {.metadata.name} {.spec.nodeName}{"\n"}{end}' \
+              2>/dev/null |
+              while read -r ns pod node; do
+                [ -n "${pod}" ] || continue
+                base=".tests/agent-logs/${node}_${pod}"
+                # Each snapshot is the whole log so far. Write to .tmp and only move on success,
+                # so a failed read (node down) never truncates a good earlier capture.
+                if kubectl logs -n "${ns}" "${pod}" --timestamps > "${base}.log.tmp" 2>/dev/null; then
+                  mv "${base}.log.tmp" "${base}.log"
+                else
+                  rm -f "${base}.log.tmp"
+                fi
+                # A self-fence that restarted the container leaves its last words here only.
+                if kubectl logs -n "${ns}" "${pod}" --timestamps --previous \
+                     > "${base}.previous.log.tmp" 2>/dev/null; then
+                  mv "${base}.previous.log.tmp" "${base}.previous.log"
+                else
+                  rm -f "${base}.previous.log.tmp"
+                fi
+              done
+            sleep 10
+          done
+          SCRIPT
+          chmod +x /tmp/agent-log-collector.sh
+          nohup /tmp/agent-log-collector.sh > /tmp/agent-log-collector.out 2>&1 &
+          echo $! > /tmp/agent-log-collector.pid
+          disown || true
+          echo "agent log collector started (pid $(cat /tmp/agent-log-collector.pid))"
+
+      - name: Run e2e tests (BlockPerNode subset)
+        timeout-minutes: 60
+        env:
+          CERT_MANAGER_INSTALL_SKIP: "true"
+          E2E_KIND: "true"
+          OPERATOR_NS: sbr-operator-system
+          LABEL_FILTER: "bpn"
+        run: make test-e2e
+
+      - name: Stop kind reboot watcher
+        if: ${{ always() }}
+        run: |
+          [ -f /tmp/wd-helper.pid ] && kill "$(cat /tmp/wd-helper.pid)" 2>/dev/null || true
+          mkdir -p .tests
+          cp /tmp/wd-helper.log .tests/reboot-watcher.log 2>/dev/null || true
+
+      - name: Stop agent log collector
+        if: ${{ always() }}
+        run: |
+          [ -f /tmp/agent-log-collector.pid ] && kill "$(cat /tmp/agent-log-collector.pid)" 2>/dev/null || true
+          rm -f .tests/agent-logs/*.tmp 2>/dev/null || true
+          ls -la .tests/agent-logs/ 2>/dev/null || echo "no agent logs captured"
+
+      - name: Debug on failure
+        if: ${{ always() }}
+        run: |
+          echo "=== SBR configs ==="
+          kubectl get storagebasedremediationconfig -A -o yaml > .tests/sbr-configs.yaml || true
+          echo "=== SBR remediations ==="
+          kubectl get storagebasedremediation -A -o yaml > .tests/sbr-remediations.yaml || true
+          echo "=== PVCs ==="
+          kubectl get pvc -A > .tests/pvcs.yaml || true
+          echo "=== Agent pods ==="
+          # Agent pods carry app=sbr-agent; the previous selector matched nothing.
+          kubectl get pods -A -l app=sbr-agent -o wide > .tests/agent-pods.txt || true
+          kubectl get pods -A -l app=sbr-agent -o yaml > .tests/agent-pods.yaml || true
+          echo "=== Events ==="
+          kubectl get events -A --sort-by=.metadata.creationTimestamp > .tests/events.txt || true
+          echo "=== Operator logs ==="
+          kubectl logs -n ${OPERATOR_NAMESPACE} -l control-plane=controller-manager --tail=200 > .tests/operator-logs.txt || true
+          make dev-ci-debug 2>/dev/null || true
+
+      # Agent logs must come off the node filesystem, not the API. A self-fenced node takes its
+      # kubelet down, so `kubectl logs` returns nothing for exactly the pod we need to inspect,
+      # and the reboot watcher then restarts the node container. /var/log/pods survives both,
+      # so copy it straight out of each Kind node.
+      - name: Collect agent logs from node filesystems
+        if: ${{ always() }}
+        run: |
+          mkdir -p .tests/node-pod-logs
+          for node in $(docker ps --filter "label=io.x-k8s.kind.cluster=${MEDIK8S_CLUSTER_NAME}" --format '{{.Names}}'); do
+            echo "=== ${node} ==="
+            # Agent pod log dirs are named <namespace>_<pod>_<uid>; keep only SBR agent ones.
+            docker exec "${node}" sh -c 'ls /var/log/pods 2>/dev/null | grep sbr-agent || true' |
+              while read -r dir; do
+                [ -n "${dir}" ] || continue
+                mkdir -p ".tests/node-pod-logs/${node}"
+                docker cp "${node}:/var/log/pods/${dir}" ".tests/node-pod-logs/${node}/" 2>/dev/null \
+                  && echo "  collected ${dir}" \
+                  || echo "  failed ${dir}"
+              done
+          done
+          # Kubelet journal explains an unexpected node restart (watchdog reboot vs container kill).
+          for node in $(docker ps --filter "label=io.x-k8s.kind.cluster=${MEDIK8S_CLUSTER_NAME}" --format '{{.Names}}'); do
+            docker exec "${node}" journalctl -u kubelet --no-pager -n 500 \
+              > ".tests/node-pod-logs/${node}-kubelet.log" 2>/dev/null || true
+          done
+
+      - name: Teardown Kind cluster
+        if: ${{ always() }}
+        run: make dev-teardown
+
+      - name: Upload test artifacts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpn-e2e-artifacts
+          path: .tests/
+          include-hidden-files: true
+          if-no-files-found: ignore
