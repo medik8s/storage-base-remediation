@@ -116,6 +116,20 @@ The `NewWithSoftdogFallbackAndTestMode` function extends this behavior with test
 
 ## Error Handling
 
+### Timeout Discovery
+
+`Timeout()` checks that the device is open. For a device marked as softdog, it returns the default timeout.
+
+For other devices, it reads `WDIOC_GETTIMEOUT` into a 32-bit value, independent of the processor's byte order.
+It interprets this value as a signed C integer and requires a positive number of seconds.
+It reads `/sys/class/watchdog/*/timeout` only when the ioctl is unsupported (`ENOTTY`) or returns a non-positive value.
+SBR reads the sysfs timeout only for the watchdog device it opened.
+It uses `fstat` on the open descriptor to obtain the device's major and minor numbers.
+It matches those numbers against the sysfs `dev` files, regardless of the configured filename or symbolic links.
+The legacy `/dev/watchdog` device (10:130) resolves only to an existing `watchdog0` entry.
+Discovery fails if SBR cannot establish the device identity or obtain a valid timeout for that device.
+SBR never uses another watchdog's timeout. Other ioctl errors stop discovery.
+
 The package provides detailed error information:
 
 ```go

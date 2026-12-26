@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -54,45 +55,64 @@ func (w *Watchdog) readTimeoutFromSysfsFile(path, deviceName string) (time.Durat
 	return timeoutDuration, nil
 }
 
-// getTimeoutSysfs reads the watchdog timeout from sysfs
-// This is a fallback when ioctl is not available
+// getTimeoutSysfs reads the sysfs timeout for the opened watchdog device.
 func (w *Watchdog) getTimeoutSysfs() (time.Duration, error) {
-	// Try watchdog0 first (most common case - primary hardware watchdog)
-	watchdog0Path := fmt.Sprintf("%s/%s/%s", SysfsWatchdogClass, SysfsWatchdog0, SysfsTimeoutFile)
-	if timeout, err := w.readTimeoutFromSysfsFile(watchdog0Path, SysfsWatchdog0); err == nil {
-		return timeout, nil
+	return w.readTimeoutSysfs(unix.Fstat, SysfsWatchdogClass)
+}
+
+func (w *Watchdog) readTimeoutSysfs(statDevice func(int, *unix.Stat_t) error, root string) (time.Duration, error) {
+	var stat unix.Stat_t
+	if err := statDevice(w.fd, &stat); err != nil {
+		return 0, fmt.Errorf("failed to stat opened watchdog device: %w", err)
+	}
+	if stat.Mode&unix.S_IFMT != unix.S_IFCHR {
+		return 0, fmt.Errorf("opened watchdog is not a character device")
 	}
 
-	// If watchdog0 doesn't exist or failed, enumerate all watchdog devices
-	entries, err := os.ReadDir(SysfsWatchdogClass)
+	major, minor := unix.Major(uint64(stat.Rdev)), unix.Minor(uint64(stat.Rdev))
+	want := fmt.Sprintf("%d:%d", major, minor)
+	paths, err := filepath.Glob(filepath.Join(root, "watchdog*", "dev"))
 	if err != nil {
-		return 0, fmt.Errorf("failed to read %s: %w", SysfsWatchdogClass, err)
+		return 0, fmt.Errorf("failed to scan watchdog devices in %s: %w", root, err)
 	}
 
-	for _, entry := range entries {
-		if entry.Name() == SysfsWatchdog0 {
+	// The legacy misc device (10:130) aliases watchdog0, never another watchdog.
+	legacy := major == 10 && minor == 130
+	for _, path := range paths {
+		devicePath := filepath.Dir(path)
+		deviceName := filepath.Base(devicePath)
+		if legacy && deviceName != SysfsWatchdog0 {
 			continue
 		}
-		timeoutPath := fmt.Sprintf("%s/%s/%s", SysfsWatchdogClass, entry.Name(), SysfsTimeoutFile)
-		if timeout, err := w.readTimeoutFromSysfsFile(timeoutPath, entry.Name()); err == nil {
-			return timeout, nil
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if legacy || strings.TrimSpace(string(data)) == want {
+			return w.readTimeoutFromSysfsFile(filepath.Join(devicePath, SysfsTimeoutFile), deviceName)
 		}
 	}
 
-	return 0, fmt.Errorf("no readable timeout found in %s", SysfsWatchdogClass)
+	return 0, fmt.Errorf("no sysfs watchdog entry in %s matches opened device %s", root, want)
 }
 
 // getTimeoutIoctl reads the actual hardware timeout from the watchdog device using ioctl
 func (w *Watchdog) getTimeoutIoctl() (time.Duration, error) {
-	timeoutSeconds, err := unix.IoctlGetInt(w.fd, unix.WDIOC_GETTIMEOUT)
+	// A 4-byte kernel write into an 8-byte Go int misplaces the value on big-endian s390x.
+	return w.readTimeoutIoctl(unix.IoctlGetUint32)
+}
+
+func (w *Watchdog) readTimeoutIoctl(ioctlGetUint32 func(int, uint) (uint32, error)) (time.Duration, error) {
+	value, err := ioctlGetUint32(w.fd, unix.WDIOC_GETTIMEOUT)
 	if err != nil {
 		if errors.Is(err, unix.ENOTTY) {
 			return 0, ErrIoctlNotSupported
 		}
 		return 0, fmt.Errorf("ioctl unix.WDIOC_GETTIMEOUT failed: %w", err)
 	}
+	timeoutSeconds := int32(value)
 	if timeoutSeconds <= 0 {
-		return 0, fmt.Errorf("ioctl returned invalid timeout value: %d", timeoutSeconds)
+		return 0, fmt.Errorf("%w: %d", errInvalidTimeout, timeoutSeconds)
 	}
 
 	timeoutDuration := time.Duration(timeoutSeconds) * time.Second

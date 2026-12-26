@@ -17,6 +17,8 @@ limitations under the License.
 package watchdog
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -591,7 +593,7 @@ func createMockWatchdog(t *testing.T) *Watchdog {
 // TestTimeout tests the Timeout method error handling.
 // The Timeout() method implements a three-tier discovery approach:
 //  1. Pre-check: Verify device is open and fd is valid → return error if checks fail
-//  2. Primary: Try WDIOC_GETTIMEOUT ioctl → return error if fails (unless ErrIoctlNotSupported)
+//  2. Primary: Try WDIOC_GETTIMEOUT ioctl → return real errors, use sysfs for unsupported ioctl or non-positive values
 //  3. Fallback: Try sysfs at /sys/class/watchdog/*/timeout → return error if fails
 //
 // This test covers the pre-check code paths:
@@ -599,10 +601,7 @@ func createMockWatchdog(t *testing.T) *Watchdog {
 //   - Invalid file descriptor returns error
 //   - Device marked not open returns error
 //
-// Note: Discovery failures (ioctl and sysfs both failing) are tested via the sysfs parsing
-// tests in TestReadTimeoutFromSysfsFile in watchdog_linux_test.go. This separation avoids
-// discovering the host system's watchdog device, which would cause test failures in
-// environments with actual hardware watchdogs and break test isolation.
+// TestDiscoverTimeout tests discovery without accessing the host's watchdog or sysfs.
 func TestTimeout(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -672,6 +671,59 @@ func TestTimeout(t *testing.T) {
 				if err != nil {
 					t.Errorf("Expected no error, got: %v", err)
 				}
+			}
+		})
+	}
+}
+
+func TestDiscoverTimeout(t *testing.T) {
+	sysfsErr := errors.New("sysfs unavailable")
+	tests := []struct {
+		name        string
+		ioctlErr    error
+		sysfsErr    error
+		wantSysfs   bool
+		wantTimeout time.Duration
+		wantErr     error
+	}{
+		{name: "ioctl succeeds", wantTimeout: 60 * time.Second},
+		{name: "unsupported ioctl", ioctlErr: ErrIoctlNotSupported, wantSysfs: true, wantTimeout: 30 * time.Second},
+		{name: "invalid timeout", ioctlErr: fmt.Errorf("%w: 0", errInvalidTimeout), wantSysfs: true, wantTimeout: 30 * time.Second},
+		{name: "negative timeout", ioctlErr: fmt.Errorf("%w: -1", errInvalidTimeout), wantSysfs: true, wantTimeout: 30 * time.Second},
+		{name: "io error", ioctlErr: unix.EIO, wantErr: unix.EIO},
+		{name: "permission error", ioctlErr: unix.EPERM, wantErr: unix.EPERM},
+		{name: "bad file descriptor", ioctlErr: unix.EBADF, wantErr: unix.EBADF},
+		{name: "unsupported ioctl and sysfs fails", ioctlErr: ErrIoctlNotSupported, sysfsErr: sysfsErr, wantSysfs: true, wantErr: sysfsErr},
+		{name: "invalid timeout and sysfs fails", ioctlErr: errInvalidTimeout, sysfsErr: sysfsErr, wantSysfs: true, wantErr: sysfsErr},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wd := &Watchdog{logger: logr.Discard()}
+			sysfsCalled := false
+			timeout, err := wd.discoverTimeout(
+				func() (time.Duration, error) {
+					if tt.ioctlErr != nil {
+						return 0, tt.ioctlErr
+					}
+					return 60 * time.Second, nil
+				},
+				func() (time.Duration, error) {
+					sysfsCalled = true
+					if tt.sysfsErr != nil {
+						return 0, tt.sysfsErr
+					}
+					return 30 * time.Second, nil
+				},
+			)
+			if timeout != tt.wantTimeout {
+				t.Errorf("Expected timeout %v, got %v", tt.wantTimeout, timeout)
+			}
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("Expected error %v, got %v", tt.wantErr, err)
+			}
+			if sysfsCalled != tt.wantSysfs {
+				t.Errorf("Expected sysfs call %t, got %t", tt.wantSysfs, sysfsCalled)
 			}
 		})
 	}
